@@ -19,7 +19,7 @@ enum SourceCatalogRouting {
     static func kind(for href: String) -> CatalogKind? {
         guard let url = URL(string: href), let host = url.host?.lowercased() else { return nil }
         let name = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-        if ["aniworld.to", "aniworld.cc"].contains(name), url.path.hasPrefix("/anime/stream/") { return .anime }
+        if ["aniworld.to", "aniworld.cc"].contains(name), url.path.range(of: #"^/anime/(?:stream/)?[^/]+(?:/|$)"#, options: .regularExpression) != nil { return .anime }
         if ["s.to", "serienstream.to", "serienstream.cx"].contains(name), url.path.hasPrefix("/serie/") { return .series }
         if name == "southpark.de", url.path == "/seasons/south-park" || url.path.hasPrefix("/folgen/") { return .series }
         return nil
@@ -48,7 +48,9 @@ final class SourceCatalog: ObservableObject {
     func load() async {
         guard !loading else { return }
         if let loadedAt, Date().timeIntervalSince(loadedAt) < 300 { return }
-        guard let module = BundledUnifiedSource.module else { return }
+        await ModuleManager.shared.ensureUnifiedGermanSource()
+        guard let bundled = BundledUnifiedSource.module else { return }
+        let module = SourceModuleRevision.effective(ModuleManager.shared.modules.first { $0.id == bundled.id } ?? bundled)
         loading = true
         defer { loading = false }
         errors = []; failures = [:]

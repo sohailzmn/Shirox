@@ -114,6 +114,10 @@ enum PlaybackHistoryIdentity {
         }
         url.scheme = "https"; url.query = nil; url.fragment = nil
         url.path = url.path.replacingOccurrences(of: "/serie/stream/", with: "/serie/")
+        if url.host == "aniworld.to", url.path.hasPrefix("/anime/"), !url.path.hasPrefix("/anime/stream/") {
+            // Preserve existing episode-progress keys across AniWorld's V2 URL migration.
+            url.path = "/anime/stream/" + url.path.dropFirst("/anime/".count)
+        }
         while url.path.hasSuffix("/") { url.path.removeLast() }
         return url.string ?? href
     }

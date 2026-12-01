@@ -171,8 +171,8 @@ enum ModuleSeasonFallback {
 
         let preferSeries = dexter.contains("dexter")
         let origins = (supportsSeries && preferSeries
-            ? ["https://serienstream.to/serie/", "https://aniworld.to/anime/stream/"]
-            : ["https://aniworld.to/anime/stream/", "https://serienstream.to/serie/"])
+            ? ["https://serienstream.to/serie/", "https://aniworld.to/anime/"]
+            : ["https://aniworld.to/anime/", "https://serienstream.to/serie/"])
             .filter {
                 ($0.contains("aniworld") && supportsAnime) ||
                 ($0.contains("serienstream") && supportsSeries)

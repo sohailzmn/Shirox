@@ -1,11 +1,17 @@
 import Foundation
 import SwiftUI
 import Combine
+import JavaScriptCore
 
 /// The bundled resolver is a minimum revision for this app, including when a
 /// detail view still holds a value copied before the launch migration.
+@MainActor
 enum SourceModuleRevision {
     static func effective(_ module: ModuleDefinition) -> ModuleDefinition {
+        if let updated = ModuleManager.shared.modules.first(where: { $0.id == module.id }),
+           updated.version.compare(module.version, options: .numeric) == .orderedDescending {
+            return updated
+        }
         guard var bundled = BundledUnifiedSource.module, module.id == bundled.id,
               module.version.compare(bundled.version, options: .numeric) != .orderedDescending else { return module }
         bundled.jsonUrl = module.jsonUrl
@@ -51,6 +57,18 @@ final class ModuleManager: ObservableObject {
     private let unifiedGermanInstalledKey = "shiroxUnifiedGermanBootstrappedV1"
     private var unifiedGermanBootstrapTask: Task<Void, Never>?
     private var didCheckUnifiedGermanThisLaunch = false
+    private var unifiedRefreshTask: Task<Void, Never>?
+    private var lastUnifiedRefresh: Date?
+
+    func refreshUnifiedGermanSourceIfNeeded() async {
+        if let task = unifiedRefreshTask { await task.value; return }
+        if let lastUnifiedRefresh, Date().timeIntervalSince(lastUnifiedRefresh) < 300 { return }
+        let task = Task { @MainActor in await self.refreshUnifiedGermanSource() }
+        unifiedRefreshTask = task
+        await task.value
+        lastUnifiedRefresh = Date()
+        unifiedRefreshTask = nil
+    }
 
     private init() {
         loadFromStorage()
@@ -75,13 +93,13 @@ final class ModuleManager: ObservableObject {
             if installBundledSource() {
                 // The app and its tested resolver ship together. A remote update
                 // is optional and must never delay the first playback attempt.
-                Task { await self.refreshUnifiedGermanSource() }
+                Task { await self.refreshUnifiedGermanSourceIfNeeded() }
                 return
             }
             // Already installed? Pick up a repaired manifest/script at launch.
             // Respect explicit user removal: do not silently reinstall it.
             if UserDefaults.standard.bool(forKey: unifiedGermanInstalledKey) {
-                await refreshUnifiedGermanSource()
+                await refreshUnifiedGermanSourceIfNeeded()
                 return
             }
             if modules.contains(where: { $0.jsonUrl == unifiedGermanURL }) {
@@ -141,7 +159,7 @@ final class ModuleManager: ObservableObject {
             await cacheAssets(for: &fresh)
             // Never replace a cached module with a manifest whose JS failed
             // to download, or re-add it after the user removed it mid-refresh.
-            guard let script = fresh.scriptContent, !script.isEmpty,
+            guard let script = fresh.scriptContent, Self.validUnifiedScript(script),
                   let index = modules.firstIndex(where: { $0.jsonUrl == unifiedGermanURL }) else { return }
             let wasActive = activeModule?.id == modules[index].id
             modules[index] = fresh
@@ -150,6 +168,16 @@ final class ModuleManager: ObservableObject {
             Logger.shared.log("[Modules] Unified German source updated to \(fresh.version)", type: "Debug")
         } catch {
             Logger.shared.log("[Modules] Unified German update skipped: \(error.localizedDescription)", type: "Debug")
+        }
+    }
+
+    static func validUnifiedScript(_ script: String) -> Bool {
+        guard !script.isEmpty, script.utf8.count < 2_000_000, let context = JSContext() else { return false }
+        context.evaluateScript(script)
+        guard context.exception == nil else { return false }
+        return ["searchResults", "extractDetails", "extractEpisodes", "extractStreamUrl", "extractCatalog"].allSatisfy {
+            let value = context.objectForKeyedSubscript($0)
+            return value?.isObject == true && value?.isUndefined == false
         }
     }
 
@@ -312,9 +340,10 @@ final class ModuleManager: ObservableObject {
 
     private func cacheAssets(for module: inout ModuleDefinition) async {
         // 1. Script
-        if let scriptURL = URL(string: module.scriptUrl) {
+        if module.scriptContent?.isEmpty != false, let scriptURL = URL(string: module.scriptUrl) {
             var request = URLRequest(url: scriptURL)
             request.timeoutInterval = 12
+            request.cachePolicy = .reloadIgnoringLocalCacheData
             if let (data, response) = try? await URLSession.shared.data(for: request),
                (response as? HTTPURLResponse)?.statusCode == 200,
                let script = String(data: data, encoding: .utf8), !script.isEmpty {

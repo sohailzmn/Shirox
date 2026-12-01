@@ -160,7 +160,10 @@ struct ShiroxApp: App {
                     showOnboarding = !hasCompletedOnboarding
                 }
                 .onChange(of: scenePhase) { phase in
-                    if phase == .active { Task { await PendingWriteQueue.shared.flush() } }
+                    if phase == .active {
+                        Task { await PendingWriteQueue.shared.flush() }
+                        Task { await ModuleManager.shared.refreshUnifiedGermanSourceIfNeeded() }
+                    }
                 }
         }
         #if targetEnvironment(macCatalyst) || os(macOS)

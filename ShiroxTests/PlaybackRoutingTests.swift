@@ -363,7 +363,7 @@ final class PlaybackRoutingTests: XCTestCase {
 
     func testBundledResolverMatchesAppLanguageContract() throws {
         let bundled = try XCTUnwrap(BundledUnifiedSource.module)
-        XCTAssertEqual(bundled.version, "2.2.2")
+        XCTAssertEqual(bundled.version, "2.3.0")
         XCTAssertTrue(bundled.scriptContent?.contains("__SHIROX_LANGUAGE_CONTRACT_V2") == true)
     }
 
@@ -377,6 +377,7 @@ final class PlaybackRoutingTests: XCTestCase {
         return try JSONDecoder().decode(ModuleDefinition.self, from: JSONSerialization.data(withJSONObject: json))
     }
 
+    @MainActor
     func testLaunchUpdateCannotDowngradeBundledResolverToPublicMain() throws {
         let bundled = try XCTUnwrap(BundledUnifiedSource.module)
         let publicMain = try sourceRevision("1.1.1")
@@ -388,6 +389,7 @@ final class PlaybackRoutingTests: XCTestCase {
         XCTAssertEqual(loaded.id, publicMain.id)
     }
 
+    @MainActor
     func testDetailSnapshotCannotRunOldOrMismatchedCachedSource() throws {
         let bundled = try XCTUnwrap(BundledUnifiedSource.module)
         for version in ["1.1.1", bundled.version] {
@@ -396,6 +398,7 @@ final class PlaybackRoutingTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testNewerUnifiedResolverIsPreservedAndComparedNumerically() throws {
         let newer = try sourceRevision("2.10.0")
         let bundled = try XCTUnwrap(BundledUnifiedSource.module)
@@ -405,6 +408,7 @@ final class PlaybackRoutingTests: XCTestCase {
         XCTAssertFalse(SourceModuleRevision.acceptsRemote(newer, replacing: newer))
     }
 
+    @MainActor
     func testResolverFloorDoesNotReplaceUnrelatedModules() throws {
         let unrelated = try sourceRevision("1.0", scriptURL: "https://example.com/UnifiedGerman_v1.js")
         XCTAssertEqual(SourceModuleRevision.effective(unrelated), unrelated)
@@ -687,6 +691,23 @@ final class PlaybackRoutingTests: XCTestCase {
         XCTAssertTrue(PlayerChapterTiming.canOfferManualChapter(nil, playbackDuration: 1440))
         XCTAssertFalse(PlayerChapterTiming.canOfferManualChapter(.nan, playbackDuration: 1440))
         XCTAssertFalse(PlayerChapterTiming.canOfferManualChapter(1440, playbackDuration: .infinity))
+    }
+
+    func testAniWorldV2RoutesPreserveExistingEpisodeHistory() {
+        let old = "https://aniworld.to/anime/stream/naruto/staffel-2/episode-3"
+        let current = "https://aniworld.to/anime/naruto/staffel-2/episode-3"
+        XCTAssertEqual(SourceCatalogRouting.kind(for: current), .anime)
+        XCTAssertEqual(PlaybackHistoryIdentity.canonical(old), PlaybackHistoryIdentity.canonical(current))
+        XCTAssertEqual(PlaybackHistoryIdentity.show(old), PlaybackHistoryIdentity.show(current))
+        XCTAssertNil(SourceCatalogRouting.kind(for: "https://aniworld.to.evil.example/anime/naruto"))
+    }
+
+    @MainActor
+    func testSourceUpdateRejectsBrokenScriptBeforeReplacingWorkingCopy() throws {
+        XCTAssertFalse(ModuleManager.validUnifiedScript("<html>503 unavailable</html>"))
+        XCTAssertFalse(ModuleManager.validUnifiedScript("function searchResults() {}"))
+        XCTAssertFalse(ModuleManager.validUnifiedScript("throw new Error('broken update')"))
+        XCTAssertTrue(ModuleManager.validUnifiedScript(try XCTUnwrap(BundledUnifiedSource.module?.scriptContent)))
     }
 
 }
