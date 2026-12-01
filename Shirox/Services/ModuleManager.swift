@@ -177,7 +177,7 @@ final class ModuleManager: ObservableObject {
         guard context.exception == nil else { return false }
         return ["searchResults", "extractDetails", "extractEpisodes", "extractStreamUrl", "extractCatalog"].allSatisfy {
             let value = context.objectForKeyedSubscript($0)
-            return value?.isObject == true && value?.isUndefined == false
+            return value?.isObject == true && context.evaluateScript("typeof " + $0 + " === 'function'")?.toBool() == true
         }
     }
 
