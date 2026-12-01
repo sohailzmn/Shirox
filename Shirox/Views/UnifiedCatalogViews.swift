@@ -79,6 +79,9 @@ struct UnifiedHomeSections: View {
         }
         .task { async let metadata: () = catalog.load(); async let source: () = sources.load(); _ = await (metadata, source) }
         .onChange(of: configuration.hasToken) { _ in Task { await catalog.load() } }
+        .onReceive(ModuleManager.shared.$modules.dropFirst()) { _ in
+            Task { await sources.load() }
+        }
     }
 }
 

@@ -43,14 +43,15 @@ final class SourceCatalog: ObservableObject {
     @Published var errors: [String] = []
     @Published var loading = false
     private var loadedAt: Date?
+    private var loadedSourceVersion: String?
     private var enrichmentTask: Task<Void, Never>?
     private var failures: [CatalogKind: String] = [:]
     func load() async {
         guard !loading else { return }
-        if let loadedAt, Date().timeIntervalSince(loadedAt) < 300 { return }
         await ModuleManager.shared.ensureUnifiedGermanSource()
         guard let bundled = BundledUnifiedSource.module else { return }
         let module = SourceModuleRevision.effective(ModuleManager.shared.modules.first { $0.id == bundled.id } ?? bundled)
+        if loadedSourceVersion == module.version, let loadedAt, Date().timeIntervalSince(loadedAt) < 300 { return }
         loading = true
         defer { loading = false }
         errors = []; failures = [:]
@@ -62,6 +63,7 @@ final class SourceCatalog: ObservableObject {
         publish(seriesTitles, kind: .series)
         rows.sort { $0.id < $1.id }
         loadedAt = errors.isEmpty ? Date() : nil
+        loadedSourceVersion = module.version
         enrichmentTask?.cancel()
         let featured = rows.sorted { $0.id > $1.id }.flatMap { Array($0.titles.prefix(8)) }
         enrichmentTask = Task { await enrich(featured, module: module) }
