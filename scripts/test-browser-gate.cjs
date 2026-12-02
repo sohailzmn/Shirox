@@ -93,3 +93,28 @@ interval();assert.equal(submits,4,'a proof must not submit the default mirror wh
 sourceContext.value='selected-provider-context';interval();assert.equal(submits,5);
 assert.ok(!JSON.stringify(messages).includes('selected-provider-context'));
 console.log('PASS: only the selected provider context can consume a verified proof');
+
+
+// AniWorld V2 requires the tier it actually selected. A verified ALTCHA
+// response alone must not trigger an early /r submission in Turnstile mode.
+{
+ let tick,count=0,proofStarted=0;let state='verified';const token={value:''};
+ const nativeProof={getAttribute:()=>'/api/inline/verify-init',verify(){proofStarted++},getState:()=>state};
+ const root={dataset:{redirectGateTier:'turnstile'}};
+ const action={disabled:false,offsetParent:{}};
+ const current={value:'chosen-provider'};
+ const f={target:'player-iframe',action:'https://aniworld.to/r',querySelectorAll:()=>[token],querySelector:q=>q==='altcha-widget'?nativeProof:q==='input[name="t"]'?current:action,requestSubmit(){count++}};
+ const context={sourceDocument:true,document:{getElementById:id=>id==='player-prepare-form'?f:root},window:{__shiroxProviderActivated:true,__shiroxProviderToken:'chosen-provider',webkit:{messageHandlers:{networkLogger:{postMessage(){}}}}},ensureSourceProof:async()=>{},Promise,location:{origin:'https://aniworld.to',href:'https://aniworld.to/anime/naruto/staffel-1/episode-1'},URL,Array,setInterval:fn=>tick=fn};
+ vm.runInNewContext(source.slice(a,b),context);tick();assert.equal(count,0);assert.equal(proofStarted,0,'Turnstile-only must not launch an alternative proof');
+ token.value='genuine-cloudflare-response';tick();assert.equal(count,1);tick();assert.equal(count,1,'never replay a consumed Turnstile token');
+ root.dataset.redirectGateTier='turnstile_altcha';token.value='new-response';state='unverified';delete nativeProof.__shiroxProofSubmitted;tick();assert.equal(count,1,'combined tier waits for the real proof');
+ state='verified';tick();assert.equal(count,2);tick();assert.equal(count,2,'both combination responses are single-use');
+ root.dataset.redirectGateTier='altcha';token.value='';delete nativeProof.__shiroxProofSubmitted;tick();assert.equal(count,3,'the source-selected proof-only tier remains supported');
+ console.log('PASS: AniWorld uses only the requested tier; Turnstile stays untouched and combined challenges require both real responses');
+}
+{
+ const decoded=loader.split(slash+slash).join(slash);
+ const context={form:{},root:{dataset:{redirectGateTier:'turnstile'}},URL,location:{origin:'https://aniworld.to',href:'https://aniworld.to/anime/naruto'},customElements:{get(){throw Error('must not inspect/install an alternative widget')}},document:{}};
+ vm.runInNewContext('(async()=>{'+decoded+';await ensureSourceProof(form,root)})()',context);
+ console.log('PASS: AniWorld Turnstile never receives an injected alternative widget');
+}

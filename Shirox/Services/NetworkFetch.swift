@@ -1006,6 +1006,11 @@ class NetworkFetchMonitor: NSObject, ObservableObject {
                 // The combined tier creates its own widget after frameBridge.
                 // A second field with the same name can replace its valid payload.
                 if (root.dataset.redirectGateTier !== 'turnstile') return;
+                // AniWorld's current Turnstile tier rejects an injected ALTCHA
+                // alternative. Leave its own selected verification untouched.
+                if (['aniworld.to','www.aniworld.to','aniworld.cc','www.aniworld.cc']
+                    .includes(new URL(location.href).hostname.toLowerCase())) return;
+
                 if (form.querySelector('altcha-widget') || form.__shiroxProofLoading) return;
                 const action = new URL(form.action, location.href);
                 const challenge = new URL(root.dataset.altchaChallengeUrl || '', location.href);
@@ -1045,11 +1050,15 @@ class NetworkFetchMonitor: NSObject, ObservableObject {
                     const response = form && Array.from(form.querySelectorAll('input[name="cf-turnstile-response"]')).find(function(input) { return !!input.value; });
                     const responsePresent = !!response;
                     const root = document.getElementById('episode-redirect-gate-root');
+                    const animeSource = ['aniworld.to','www.aniworld.to','aniworld.cc','www.aniworld.cc']
+                        .includes(new URL(location.href).hostname.toLowerCase());
+                    const verificationTier = root && root.dataset.redirectGateTier || '';
                     if (form && root) ensureSourceProof(form, root).catch(function() {});
                     const proof = form && form.querySelector('altcha-widget');
                     // Run the website's own proof-of-work implementation. Never
                     // manufacture a payload or mark an unverified challenge as solved.
-                    if (proof && !proof.__shiroxProofStarted && typeof proof.verify === 'function') {
+                    const sourceRequestsProof = !animeSource || verificationTier === 'altcha' || verificationTier === 'turnstile_altcha';
+                    if (sourceRequestsProof && proof && !proof.__shiroxProofStarted && typeof proof.verify === 'function') {
                         try {
                             const challenge = new URL(proof.getAttribute('challengeurl'), location.href);
                             const action = new URL(form.action, location.href);
@@ -1063,12 +1072,20 @@ class NetworkFetchMonitor: NSObject, ObservableObject {
                     const proofVerified = !!proof && typeof proof.getState === 'function' && proof.getState() === 'verified';
                     const freshResponse = responsePresent && form.__shiroxSubmittedResponse !== response.value;
                     const freshProof = proofVerified && !proof.__shiroxProofSubmitted;
+                    // A standalone Turnstile token and a combined challenge
+                    // have different requirements. Never submit an incomplete
+                    // combination or consume the same token again.
+                    const verificationReady = animeSource
+                        ? (verificationTier === 'turnstile' ? freshResponse
+                           : verificationTier === 'turnstile_altcha' ? freshResponse && freshProof
+                           : verificationTier === 'altcha' ? freshProof : false)
+                        : freshResponse || freshProof;
                     const context = form && form.querySelector('input[name="t"]');
                     let continued = false;
                     // Keep the real site-issued response in its own form/session.
                     // requestSubmit preserves validation/submit handlers without
                     // sending the click through third-party advertising handlers.
-                    if ((freshResponse || freshProof) && context && context.value &&
+                    if (verificationReady && context && context.value &&
                         (!window.__shiroxProviderToken || context.value === window.__shiroxProviderToken) &&
                         window.__shiroxProviderActivated && form.target === 'player-iframe') {
                         const action = new URL(form.action, location.href);
