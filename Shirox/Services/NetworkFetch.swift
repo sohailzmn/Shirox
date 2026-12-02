@@ -974,8 +974,10 @@ class NetworkFetchMonitor: NSObject, ObservableObject {
         (function() {
             // Challenge frames (including their initial empty documents) must
             // retain the browser's original APIs and global scope.
+            // Initial about: frames can inherit the source page as their
+            // referrer before the verification frame navigates to Cloudflare.
             if (location.hostname.toLowerCase() === 'challenges.cloudflare.com' ||
-                (location.protocol === 'about:' && /^https:\\/\\/challenges\\.cloudflare\\.com(?:\\/|$)/i.test(document.referrer))) return;
+                (location.protocol === 'about:' && /^https:\\/\\/(?:challenges\\.cloudflare\\.com|(?:www\\.)?(?:aniworld\\.(?:to|cc)|serienstream\\.(?:to|cx)|s\\.to))(?:\\/|$)/i.test(document.referrer))) return;
             const sourceHosts = ['aniworld.to','aniworld.cc','serienstream.to','serienstream.cx','s.to'];
             const sourceDocument = sourceHosts.includes(location.hostname.toLowerCase().replace(/^www\\./,''));
             const passiveDocument = sourceDocument || location.hostname.toLowerCase() === 'challenges.cloudflare.com';

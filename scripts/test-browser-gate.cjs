@@ -118,3 +118,11 @@ console.log('PASS: only the selected provider context can consume a verified pro
  vm.runInNewContext('(async()=>{'+decoded+';await ensureSourceProof(form,root)})()',context);
  console.log('PASS: AniWorld Turnstile never receives an injected alternative widget');
 }
+
+
+// Initial verification documents can still be about:blank/about:srcdoc with
+// the source site's referrer. Do not apply generic player hooks there.
+for(const referrer of ['https://aniworld.to/anime/naruto','https://aniworld.cc/','https://serienstream.to/serie/dexter','https://s.to/serie/stream/dexter']){
+ const untouched={};vm.runInNewContext('(function(){'+source.slice(guardStart,guardEnd).split('\\\\').join('\\')+';window.modified=true})()', {location:{protocol:'about:',hostname:''},document:{referrer},window:untouched});assert.equal(untouched.modified,undefined,referrer);
+}
+console.log('PASS: source-parented initial verification frames retain untouched browser APIs');
