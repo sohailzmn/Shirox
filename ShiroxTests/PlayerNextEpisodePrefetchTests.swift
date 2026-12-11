@@ -84,9 +84,11 @@ final class PlayerNextEpisodePrefetchTests: XCTestCase {
         XCTAssertTrue(PlayerChapterTiming.shouldOfferNext(
             at: 1_340, duration: 1_425, segments: valid, hasNext: true))
         XCTAssertFalse(PlayerChapterTiming.shouldOfferNext(
-            at: 1_340, duration: 1_425, segments: credits(verified: false), hasNext: true))
+            at: 1_330, duration: 1_425, segments: credits(verified: false), hasNext: true))
         XCTAssertTrue(PlayerChapterTiming.shouldOfferNext(
-            at: 1_407, duration: 1_425, segments: nil, hasNext: true))
+            at: 1_340, duration: 1_425, segments: nil, hasNext: true))
+        XCTAssertTrue(PlayerChapterTiming.shouldOfferNext(
+            at: 1_425, duration: 1_425, segments: nil, hasNext: true))
         XCTAssertFalse(PlayerChapterTiming.shouldOfferNext(
             at: 1_410, duration: 1_425, segments: nil, hasNext: false))
     }
@@ -125,6 +127,8 @@ final class PlayerNextEpisodePrefetchTests: XCTestCase {
         XCTAssertFalse(PlayerChapterTiming.shouldAdvanceAtCreditsStart(
             at: 1_340, duration: 1_425, segments: chapters))
         XCTAssertFalse(PlayerChapterTiming.shouldOfferNext(
+            at: 1_330, duration: 1_425, segments: chapters, hasNext: true))
+        XCTAssertTrue(PlayerChapterTiming.shouldOfferNext(
             at: 1_340, duration: 1_425, segments: chapters, hasNext: true))
     }
 

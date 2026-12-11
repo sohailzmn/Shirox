@@ -25,6 +25,25 @@ struct EpisodeLink: Identifiable, Equatable {
 /// occurrence. We instead match the playing episode at or after `anchor` — the furthest
 /// index the player has reached — so "next after S2 E1" is S2 E2, not S1 E2.
 enum EpisodeNavigator {
+    /// Resolve a source route alias only after looking for the exact saved href.
+    /// Generic modules may use query parameters to identify different episodes.
+    static func index(matching href: String?, in episodes: [EpisodeLink]) -> Int? {
+        guard let href, !href.isEmpty else { return nil }
+        if let index = episodes.firstIndex(where: { $0.href == href }) { return index }
+        guard let kind = SourceCatalogRouting.kind(for: href) else { return nil }
+
+        let canonical = PlaybackHistoryIdentity.canonical(href)
+        return episodes.firstIndex {
+            SourceCatalogRouting.accepts($0.href, kind: kind) && PlaybackHistoryIdentity.canonical($0.href) == canonical
+        }
+    }
+
+    private static func currentIndex(href: String?, orNumber number: Int, in episodes: [EpisodeLink]) -> Int? {
+        if let href, !href.isEmpty { return index(matching: href, in: episodes) }
+        let matches = episodes.indices.filter { Int(episodes[$0].number) == number }
+        return matches.count == 1 ? matches.first : nil
+    }
+
     /// The episode following the currently-playing one.
     ///
     /// - Parameters:
@@ -56,7 +75,7 @@ enum EpisodeNavigator {
     /// and the next episode, or `nil` at the end of the list / if `href` isn't found.
     static func next(afterHref href: String?, in episodes: [EpisodeLink])
         -> (current: Int, episode: EpisodeLink)? {
-        guard let href, let current = episodes.firstIndex(where: { $0.href == href }),
+        guard let current = index(matching: href, in: episodes),
               current + 1 < episodes.count else { return nil }
         return (current, episodes[current + 1])
     }
@@ -71,15 +90,11 @@ enum EpisodeNavigator {
     /// neither matches — a refetch that can't identify the episode must abort rather than
     /// resurrect a nearest-but-wrong one.
     ///
-    /// The number fallback (no href / unmatched href — e.g. legacy Continue-Watching items, or a
-    /// module that changed its URL format) only fires when the number is *unambiguous*. On a flat
-    /// multi-season list the number repeats and a first-match lookup always lands on season 1 —
-    /// the "leave the app, come back on season 1" bug. When the number is ambiguous we can't tell
-    /// which season is on screen, so we abort (nil) rather than silently swap in season 1.
+    /// A legacy item without an href can use its number if the number is unique in the list.
+    /// A saved href that no longer appears must not be replaced by a number from another season.
     static func resolve(href: String?, orNumber number: Int, in episodes: [EpisodeLink]) -> EpisodeLink? {
-        if let href, let ep = episodes.first(where: { $0.href == href }) { return ep }
-        let numberMatches = episodes.filter { Int($0.number) == number }
-        return numberMatches.count == 1 ? numberMatches.first : nil
+        guard let current = currentIndex(href: href, orNumber: number, in: episodes) else { return nil }
+        return episodes[current]
     }
 
     /// Converts a module's own episode number back to the season-relative number the app tracks.
@@ -121,18 +136,8 @@ enum EpisodeNavigator {
     /// items predate the stored href). Returns just the next episode, or `nil` at the end of
     /// the list, when the href is unknown and the number is ambiguous or absent.
     static func next(afterHref href: String?, orNumber number: Int, in episodes: [EpisodeLink]) -> EpisodeLink? {
-        if let step = next(afterHref: href, in: episodes) { return step.episode }
-        // No usable href — fall back to the number, but only when it identifies exactly one
-        // episode. This previously picked the *nearest* number when no exact match existed,
-        // which silently advanced into the wrong season on any list the app tracks
-        // season-relative while the module numbers it continuously (a sequel listed as 13…24):
-        // "next" after S2 E1 searched a list containing no episode 1 at all and landed wherever
-        // the arithmetic pointed, then wrote that number through to AniList/MAL. `resolve`
-        // above already declines ambiguous number matches for this exact reason; guessing here
-        // contradicted it. Returning nil lets the player fall through to its downloaded-episode
-        // and sequel paths instead of playing and syncing something wrong.
-        let matches = episodes.enumerated().filter { Int($0.element.number) == number }
-        guard matches.count == 1, let i = matches.first?.offset, i + 1 < episodes.count else { return nil }
-        return episodes[i + 1]
+        guard let current = currentIndex(href: href, orNumber: number, in: episodes),
+              current + 1 < episodes.count else { return nil }
+        return episodes[current + 1]
     }
 }
