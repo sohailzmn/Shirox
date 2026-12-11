@@ -42,7 +42,7 @@ import Combine
     // MARK: - Public API
 
     /// Upserts an item during active playback.
-    /// At ≥ 90%: marks episode watched and queues the next one as a placeholder.
+    /// At the configured threshold, marks the episode watched and queues the next one.
     /// Enforces the one-item-per-show invariant via removeAllShowItems.
     func save(_ item: ContinueWatchingItem) {
         recordEpisodeProgress(item)
@@ -50,10 +50,7 @@ import Combine
         var newItems = items
         removeAllShowItems(for: item, in: &newItems)
 
-        let watchedThreshold: Double = {
-            guard UserDefaults.standard.object(forKey: "watchedPercentage") != nil else { return 0.9 }
-            return UserDefaults.standard.double(forKey: "watchedPercentage") / 100.0
-        }()
+        let watchedThreshold = EpisodePlaybackProgress.watchedThreshold
         if item.totalSeconds > 0 && item.watchedSeconds / item.totalSeconds >= watchedThreshold {
             if item.localImportName != nil {
                 // A single picked file has no "next episode" to queue. Drop the finished card

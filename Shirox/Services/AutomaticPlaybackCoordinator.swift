@@ -84,6 +84,21 @@ struct AutomaticPlaybackRequest {
     var moduleID: String? = nil
     var preferredStreamTitle: String? = nil
     var isResume = false
+
+    /// Old history may keep the episode URL after the module ID or detail URL
+    /// has changed. A complete source route is enough to resume that episode.
+    var savedSourceEpisode: (episode: EpisodeLink, detailHref: String)? {
+        guard isResume, let href = episodeHref, SourceCatalogRouting.accepts(href, kind: kind),
+              let url = URLComponents(string: href), url.user == nil, url.password == nil, url.port == nil,
+              let season = ModuleSeasonRouting.seasonNumber(for: href), season == self.season,
+              let number = ModuleSeasonRouting.episodeNumber(for: href), number == episode else { return nil }
+        let show = PlaybackHistoryIdentity.show(href)
+        guard show != PlaybackHistoryIdentity.canonical(href), SourceCatalogRouting.accepts(show, kind: kind) else { return nil }
+        let matchingDetail = detailHref.flatMap { detail in
+            PlaybackHistoryIdentity.show(detail) == show ? detail : nil
+        }
+        return (EpisodeLink(number: Double(number), href: href), matchingDetail ?? show)
+    }
 }
 
 struct AutomaticPlaybackResult {
@@ -103,12 +118,12 @@ final class AutomaticPlaybackCoordinator {
 
     func resume(_ item: ContinueWatchingItem) {
         let operation: @MainActor () async throws -> Void = {
-            var sourceSeason = item.sourceSeason ?? item.episodeHref.flatMap { ModuleSeasonRouting.seasonNumber(for: $0) } ?? 1
-            var sourceEpisode = item.sourceEpisode ?? item.episodeHref.flatMap { ModuleSeasonRouting.episodeNumber(for: $0) } ?? item.episodeNumber
+            var sourceSeason = item.episodeHref.flatMap { ModuleSeasonRouting.seasonNumber(for: $0) } ?? item.sourceSeason ?? 1
+            var sourceEpisode = item.episodeHref.flatMap { ModuleSeasonRouting.episodeNumber(for: $0) } ?? item.sourceEpisode ?? item.episodeNumber
             var episodeHref = item.episodeHref
             // A queued next episode can cross a season boundary. Resolve it
             // after the actual completed href, never by inventing S1 E11.
-            if item.isPlaceholder,
+            if item.isPlaceholder, episodeHref == nil,
                let previous = ContinueWatchingManager.shared.episodeRecord(aniListID: item.aniListID,
                     moduleId: item.moduleId, mediaTitle: item.mediaTitle, detailHref: item.detailHref,
                     episodeNumber: item.episodeNumber - 1),
@@ -117,7 +132,7 @@ final class AutomaticPlaybackCoordinator {
                 if let module = ModuleManager.shared.modules.first(where: { $0.id == item.moduleId }) {
                     let runner = ModuleJSRunner(); try await runner.load(module: module)
                     let episodes = try await runner.fetchEpisodes(url: detail)
-                    guard let next = EpisodeNavigator.next(afterHref: anchor, orNumber: item.episodeNumber - 1, in: episodes) else {
+                    guard let next = EpisodeNavigator.next(afterHref: anchor, in: episodes)?.episode else {
                         throw AutomaticPlaybackError.noEpisode
                     }
                     episodeHref = next.href
@@ -144,20 +159,29 @@ final class AutomaticPlaybackCoordinator {
                     preferredStreamTitle: result.selected.title, isResume: true)
             }
             var playingHref = result.episode.href
-            let relativeOffset = sourceEpisode - item.episodeNumber
             let next: WatchNextLoader = { number in
                 let runner = ModuleJSRunner(); try await runner.load(module: result.module)
-                let episodes = try await PlaybackDeadline.run(seconds: 8) {
-                    try await runner.fetchEpisodes(url: result.detailHref, season: sourceSeason)
+                let currentHref = playingHref
+                let currentSeason = ModuleSeasonRouting.seasonNumber(for: currentHref)
+                let isSeries = DetailViewModel.isSeriesSource(currentHref)
+                let followsSourceCatalogue = isSeries || (item.aniListID == nil && item.malID == nil)
+                let step: (episode: EpisodeLink, number: Int)? = try await PlaybackDeadline.run(seconds: 24) {
+                    let scoped = try await runner.fetchEpisodes(url: result.detailHref, season: currentSeason)
+                    if let step = Self.nextResumeEpisode(after: currentHref, progressNumber: number,
+                                                        in: scoped, mayCrossSeason: followsSourceCatalogue) {
+                        return step
+                    }
+                    guard currentSeason != nil, followsSourceCatalogue else { return nil }
+                    let full = try await runner.fetchEpisodes(url: result.detailHref)
+                    return Self.nextResumeEpisode(after: currentHref, progressNumber: number,
+                                                  in: full, mayCrossSeason: true)
                 }
-                guard let next = EpisodeNavigator.next(afterHref: playingHref, orNumber: number, in: episodes) else { return nil }
-                let streams = try await self.streams(runner: runner, episodeHref: next.href, legacyModule: result.module,
+                guard let step else { return nil }
+                let streams = try await self.streams(runner: runner, episodeHref: step.episode.href, legacyModule: result.module,
                     preferredStreamTitle: result.selected.title, isResume: true)
-                playingHref = next.href
-                let sourceNumber = ModuleSeasonRouting.episodeNumber(for: next.href) ?? Int(next.number)
-                let progressNumber = sourceNumber - relativeOffset
-                guard progressNumber > 0 else { return nil }
-                return (streams: streams, episodeNumber: progressNumber, episodeHref: next.href)
+                try Task.checkCancellation()
+                playingHref = step.episode.href
+                return (streams: streams, episodeNumber: step.number, episodeHref: step.episode.href)
             }
             #if os(iOS)
             PlayerPresenter.shared.presentPlayer(stream: result.selected, streams: result.streams, context: context,
@@ -176,6 +200,24 @@ final class AutomaticPlaybackCoordinator {
         #else
         Task { do { try await operation() } catch { Logger.shared.log("[AutoPlay] resume failed", type: "Player") } }
         #endif
+    }
+
+    nonisolated static func nextResumeEpisode(after href: String, progressNumber: Int, in episodes: [EpisodeLink],
+                                              mayCrossSeason: Bool) -> (episode: EpisodeLink, number: Int)? {
+        guard let step = EpisodeNavigator.next(afterHref: href, in: episodes) else { return nil }
+        if SourceCatalogRouting.kind(for: href) != nil,
+           PlaybackHistoryIdentity.show(step.episode.href) != PlaybackHistoryIdentity.show(href) { return nil }
+        let currentSeason = ModuleSeasonRouting.seasonNumber(for: href)
+        let targetSeason = ModuleSeasonRouting.seasonNumber(for: step.episode.href)
+        if currentSeason != targetSeason {
+            guard mayCrossSeason, let currentSeason, let targetSeason, targetSeason > currentSeason else { return nil }
+            // Only the complete catalogue has continuous episode numbers.
+            return (step.episode, max(progressNumber + 1, Int(step.episode.number)))
+        }
+        let current = ModuleSeasonRouting.episodeNumber(for: href) ?? Int(episodes[step.current].number)
+        let target = ModuleSeasonRouting.episodeNumber(for: step.episode.href) ?? Int(step.episode.number)
+        guard target > current else { return nil }
+        return (step.episode, progressNumber + target - current)
     }
 
     func resolve(_ request: AutomaticPlaybackRequest,
@@ -204,6 +246,8 @@ final class AutomaticPlaybackCoordinator {
         // cannot change that route and previously delayed it by up to 3 seconds.
         var resolvedSeasonOffset: Int?
         await ModuleManager.shared.ensureUnifiedGermanSource()
+        let savedSourceEpisode = request.savedSourceEpisode
+        let unifiedModuleID = savedSourceEpisode == nil ? nil : BundledUnifiedSource.module?.id
         var modules = ModuleManager.shared.modules.map { SourceModuleRevision.effective($0) }.filter { !$0.isManga && !$0.isLocalPlayback && !$0.isJellyfin && SourceCatalogRouting.acceptsModule($0, kind: request.kind) }
         if modules.isEmpty {
             await ModuleManager.shared.ensureUnifiedGermanSource()
@@ -230,7 +274,12 @@ final class AutomaticPlaybackCoordinator {
             do {
                 try await PlaybackDeadline.run(seconds: 5) { try await runner.load(module: module) }
                 var items: [SearchItem] = []
-                if module.id == request.moduleID, let href = request.detailHref {
+                let direct = savedSourceEpisode.flatMap { saved in
+                    module.id == request.moduleID || module.id == unifiedModuleID ? saved : nil
+                }
+                if let direct {
+                    items = [SearchItem(title: request.title, image: "", href: direct.detailHref)]
+                } else if module.id == request.moduleID, let href = request.detailHref {
                     items = [SearchItem(title: request.title, image: "", href: href)]
                 } else {
                     let queries = Array(ModuleSeasonFallback.queries(for: request.title, alternatives: request.aliases).prefix(2))
@@ -256,7 +305,10 @@ final class AutomaticPlaybackCoordinator {
                     status?("Staffel und Folge werden geprüft …")
                     let episodes: [EpisodeLink]
                     let episode: EpisodeLink
-                    if let href = request.episodeHref, module.id == request.moduleID {
+                    if let direct {
+                        episode = direct.episode
+                        episodes = []
+                    } else if let href = request.episodeHref, module.id == request.moduleID {
                         // A direct source row already identifies the requested episode.
                         episode = EpisodeLink(number: Double(request.episode), href: href)
                         episodes = []

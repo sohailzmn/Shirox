@@ -10,6 +10,35 @@ import XCTest
 /// *every* row numbered 5 — so S2 E5 showed S1 E5's progress bar and, when tapped, resumed
 /// season 1's stream. The unique per-episode `href` disambiguates the two.
 final class ContinueWatchingSeasonMatchTests: XCTestCase {
+    func testResumeRecoversEpisodeRouteAfterModuleReplacement() {
+        let href = "https://aniworld.cc/anime/tokyo-revengers/staffel-1/episode-22"
+        var request = AutomaticPlaybackRequest(title: "Tokyo Revengers", seasonIsExplicit: true, episode: 22,
+                                               episodeHref: href, isResume: true)
+        XCTAssertEqual(request.savedSourceEpisode?.episode.href, href)
+        XCTAssertEqual(request.savedSourceEpisode?.detailHref, "https://aniworld.to/anime/stream/tokyo-revengers")
+        request.detailHref = "https://aniworld.to/anime/other-show"
+        XCTAssertEqual(request.savedSourceEpisode?.detailHref, "https://aniworld.to/anime/stream/tokyo-revengers")
+        request.episode = 23
+        XCTAssertNil(request.savedSourceEpisode)
+    }
+
+    func testResumedSeriesAdvancesFromLastEpisodeToTheNextSeason() {
+        let base = "https://serienstream.to/serie/example"
+        let current = EpisodeLink(number: 10, href: base + "/staffel-1/episode-10")
+        let next = EpisodeLink(number: 11, href: base + "/staffel-2/episode-1")
+        let nextLocal = EpisodeLink(number: 2, href: base + "/staffel-2/episode-2")
+        XCTAssertNil(AutomaticPlaybackCoordinator.nextResumeEpisode(after: current.href, progressNumber: 10,
+                                                                     in: [current], mayCrossSeason: true))
+        let step = AutomaticPlaybackCoordinator.nextResumeEpisode(after: current.href, progressNumber: 10,
+                                                                   in: [current, next], mayCrossSeason: true)
+        XCTAssertEqual(step?.episode, next)
+        XCTAssertEqual(step?.number, 11)
+        XCTAssertEqual(AutomaticPlaybackCoordinator.nextResumeEpisode(after: next.href, progressNumber: 11,
+                                                                       in: [next, nextLocal], mayCrossSeason: true)?.number, 12)
+        XCTAssertNil(AutomaticPlaybackCoordinator.nextResumeEpisode(after: current.href, progressNumber: 10,
+                                                                     in: [current, next], mayCrossSeason: false))
+    }
+
     @MainActor func testEpisodePositionsSurviveSwitchingEpisodesAndBackupRoundTrip() throws {
         let manager = ContinueWatchingManager.shared
         let original = try XCTUnwrap(ProgressBackupSection().export())

@@ -22,6 +22,54 @@ import UIKit
 ///    Now Playing had the same problem in reverse — it published the local player's rate and
 ///    clock, so Control Center showed "paused, 0:00" over a movie the TV was happily playing.
 final class PlaybackRoutingTests: XCTestCase {
+    @MainActor func testAniSkipFillsMissingChaptersFromNearbyCutsWithoutTrustingThemForAutomaticSeek() async throws {
+        let exact = Data("""
+            {"found": true, "results": [
+              {"skipType": "op", "episodeLength": 1296, "interval": {"startTime": 42, "endTime": 132}}
+            ]}
+            """.utf8)
+        let alternate = Data("""
+            {"found": true, "results": [
+              {"skipType": "op", "episodeLength": 1296, "interval": {"startTime": 6, "endTime": 96}},
+              {"skipType": "ed", "episodeLength": 1296, "interval": {"startTime": 509, "endTime": 599}},
+              {"skipType": "ed", "episodeLength": 1296, "interval": {"startTime": 1250, "endTime": 1297}},
+              {"skipType": "mixed-ed", "episodeLength": 1300, "interval": {"startTime": 1202, "endTime": 1294}}
+            ]}
+            """.utf8)
+        var requests: [Double] = []
+
+        let resolved = await SkipTimestampsService.resolveAniSkipSegments(playbackDuration: 1296) { length in
+            requests.append(length)
+            return length == 0 ? alternate : exact
+        }
+        let chapters = try XCTUnwrap(resolved)
+
+        XCTAssertEqual(requests, [1296, 0])
+        XCTAssertEqual(chapters.intro?.startMs, 42_000)
+        XCTAssertEqual(chapters.credits?.startMs, 1_202_000)
+        XCTAssertTrue(chapters.autoSkipIntro)
+        XCTAssertFalse(chapters.autoNextCredits)
+        XCTAssertTrue(chapters.isDurationVerified)
+    }
+
+    @MainActor func testEpisodeResumeRespectsConfiguredCompletionPercentage() {
+        let defaults = UserDefaults.standard
+        let key = "watchedPercentage"
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+
+        let saved = ContinueWatchingItem(id: UUID(), mediaTitle: "Fixture", episodeNumber: 1,
+            episodeTitle: nil, imageUrl: "", streamUrl: "https://media.example/episode.m3u8", headers: nil,
+            subtitle: nil, streamTitle: nil, aniListID: nil, malID: nil, moduleId: "fixture",
+            detailHref: nil, watchedSeconds: 970, totalSeconds: 1_000, lastWatchedAt: .now)
+        let progress = EpisodePlaybackProgress(saved)
+
+        defaults.set(100.0, forKey: key)
+        XCTAssertEqual(progress.resumeSeconds, 970)
+        defaults.set(97.0, forKey: key)
+        XCTAssertNil(progress.resumeSeconds)
+    }
+
     @MainActor func testSourceLookupPreservesVerificationAndNetworkErrors() throws {
         XCTAssertThrowsError(try ModuleJSRunner.decodeSourceRows("{\"items\":[],\"blockedReason\":\"website_verification_required\"}")) { error in
             XCTAssertTrue(error is ModuleStreamResolutionError)
@@ -363,7 +411,7 @@ final class PlaybackRoutingTests: XCTestCase {
 
     func testBundledResolverMatchesAppLanguageContract() throws {
         let bundled = try XCTUnwrap(BundledUnifiedSource.module)
-        XCTAssertEqual(bundled.version, "2.3.1")
+        XCTAssertEqual(bundled.version, "2.3.3")
         XCTAssertTrue(bundled.scriptContent?.contains("__SHIROX_LANGUAGE_CONTRACT_V2") == true)
     }
 

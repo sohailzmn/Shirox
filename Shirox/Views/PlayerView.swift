@@ -104,6 +104,7 @@ struct PlayerView: View {
     @State private var pendingResumeTarget: Double?
     @State private var skipSegments: SkipSegments?
     @State private var activeSkipSegment: SkipSegmentType?
+    @State private var nextEpisodeUnavailable = false
     @State private var skippedSegments: Set<SkipSegmentType> = []
     @State private var skipFetchTask: Task<Void, Never>?
     @State private var didRequestSkipSegments = false
@@ -329,50 +330,61 @@ struct PlayerView: View {
                 lockOverlayView
             }
 
-            if !castManager.isConnected, skip85ButtonFrame != .zero,
+            if controlsEnabled, !isLocked, !showStallRetry, !castManager.isConnected,
                activeSkipSegment != nil || showNextEpisodePrompt {
                 GeometryReader { geometry in
-                    HStack(spacing: 10) {
+                    VStack(alignment: .trailing, spacing: 8) {
                         if let segment = activeSkipSegment {
                             PlayerSkipButton(segmentType: segment, onSkip: skipToSegmentEnd)
                         }
                         if showNextEpisodePrompt {
                             Button {
                                 guard !isLoadingNextEpisode else { return }
-                                Task { @MainActor in await loadAndAdvance() }
+                                Task { @MainActor in await loadAndAdvance(userInitiated: true) }
                             } label: {
                                 HStack(spacing: 10) {
-                                    CachedAsyncImage(
-                                        urlString: upcomingEpisodeThumbnail
-                                            ?? currentContext?.imageUrl ?? ""
-                                    )
-                                    .frame(width: 76, height: 44)
-                                    .clipped()
-                                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                                    if let thumbnail = upcomingEpisodeThumbnail, !showControls {
+                                        CachedAsyncImage(urlString: thumbnail)
+                                            .frame(width: 62, height: 36)
+                                            .clipped()
+                                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                                    }
 
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("ALS NÄCHSTES · FOLGE \((currentContext?.sourceEpisodeNumber ?? 0) + 1)")
-                                            .font(.caption2.weight(.bold))
-                                            .foregroundStyle(.white.opacity(0.8))
-                                        Text(upcomingEpisodeTitle ?? "Nächste Folge abspielen")
+                                        Text("Nächste Folge")
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(.white)
                                             .lineLimit(1)
+                                        if let title = upcomingEpisodeTitle, !showControls {
+                                            Text(title)
+                                                .font(.caption)
+                                                .foregroundStyle(.white.opacity(0.8))
+                                                .lineLimit(1)
+                                        }
                                     }
                                     Image(systemName: "play.fill")
                                         .foregroundStyle(.white)
                                 }
-                                .padding(7)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 4)
+                                .frame(minHeight: 44)
                                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 13))
                             }
                             .buttonStyle(.plain)
+                            .disabled(isLoadingNextEpisode)
+                            if nextEpisodeUnavailable {
+                                Text("Keine nächste Folge verfügbar.")
+                                    .font(.caption)
+                                    .padding(8)
+                                    .background(.regularMaterial, in: Capsule())
+                            }
                         }
                     }
-                    .frame(maxWidth: min(geometry.size.width - 40, 560), alignment: .trailing)
+                    .frame(maxWidth: max(0, min(geometry.size.width - 40, 560)), alignment: .trailing)
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .padding(.horizontal, 20)
-                    .padding(.top, max(20, min(skip85ButtonFrame.minY - geometry.frame(in: .global).minY - 62,
-                                               geometry.size.height - 100)))
+                    .frame(maxHeight: .infinity, alignment: .bottomTrailing)
+                    .padding(.bottom, episodeActionsBottomPadding(in: geometry))
                 }
                 .ignoresSafeArea()
                 .allowsHitTesting(true)
@@ -1085,7 +1097,6 @@ struct PlayerView: View {
             qualityMenuItems: qualityMenuItems,
             onMenuOpen: { overlayActive = true; hideTask?.cancel() },
             bottomPadding: bottomPad,
-            onNextEpisodeTap: (onWatchNext != nil || onSequelNeeded != nil) ? { Task { @MainActor in await loadAndAdvance() } } : nil,
             hasActiveSkipSegment: activeSkipSegment != nil,
             skipSegments: skipSegments,
             previewAsset: {
@@ -1614,10 +1625,17 @@ struct PlayerView: View {
     }
 
     private var showNextEpisodePrompt: Bool {
-        PlayerChapterTiming.shouldOfferNext(
+        let hasNext = onWatchNext != nil || onSequelNeeded != nil
+        return hasNext && (showControls || PlayerChapterTiming.shouldOfferNext(
             at: currentTime, duration: duration, segments: skipSegments,
-            hasNext: onWatchNext != nil || onSequelNeeded != nil
-        )
+            hasNext: hasNext
+        ))
+    }
+
+    private func episodeActionsBottomPadding(in geometry: GeometryProxy) -> CGFloat {
+        guard skip85ButtonFrame != .zero else { return min(116, geometry.size.height * 0.62) }
+        let buttonTop = skip85ButtonFrame.minY - geometry.frame(in: .global).minY
+        return min(max(geometry.size.height - buttonTop + 10, 52), max(52, geometry.size.height * 0.62))
     }
 
     /// Request time markers after AVPlayer reports the real length of this cut.
@@ -2156,6 +2174,7 @@ struct PlayerView: View {
         skipFetchTask = nil
         didRequestSkipSegments = false
         skipLookupAttempts = 0
+        nextEpisodeUnavailable = false
         nextSkipLookupAt = nil
         didAdvanceAfterCredits = false
         lastCreditsAdvanceAttempt = nil
@@ -2842,10 +2861,11 @@ struct PlayerView: View {
         }
     }
 
-    private func loadAndAdvance() async {
+    private func loadAndAdvance(userInitiated: Bool = false) async {
         Logger.shared.log("[PlayerView] loadAndAdvance() called", type: "Debug")
 
-        guard let epNum = currentContext?.episodeNumber else { return }
+        guard !isLoadingNextEpisode, let epNum = currentContext?.episodeNumber else { return }
+        if userInitiated { nextEpisodeUnavailable = false }
 
         if onWatchNext != nil {
             // 1. Instant: the prefetch already resolved — swap with no spinner.
@@ -2911,6 +2931,7 @@ struct PlayerView: View {
         #endif
 
         if onSequelNeeded != nil { await loadSequel() }
+        if userInitiated, !showSequelPicker, !Task.isCancelled { nextEpisodeUnavailable = true }
     }
 
     /// Applies a resolved next-episode result: prefer a downloaded copy of the exact episode

@@ -22,7 +22,7 @@ jobs:
   ios-tests:
     runs-on: ${{ inputs.runner_image || 'macos-26-intel' }}
     env:
-      SHIROX_LIVE_SOURCE_PROBE: ${{ (github.event_name == 'push' || inputs.live_source_probe) && '1' || '0' }}
+      SHIROX_LIVE_SOURCE_PROBE: ${{ inputs.live_source_probe && '1' || '0' }}
       SIMULATOR_FAMILY: ${{ startsWith(inputs.runner_image, 'macos-15') && 'iOS-18' || 'iOS-26' }}
     timeout-minutes: 60
     steps:
@@ -90,6 +90,7 @@ jobs:
             -only-testing:ShiroxTests/CloudflareBypassClearanceTests \
             -only-testing:ShiroxTests/EpisodeNavigatorTests \
             -only-testing:ShiroxTests/PlayerForegroundRecoveryTests \
+            -only-testing:ShiroxTests/PlayerNextEpisodePrefetchTests \
             -only-testing:ShiroxTests/ContinueWatchingSeasonMatchTests \
             -only-testing:ShiroxTests/BackupProgressSectionTests \
             CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGN_ENTITLEMENTS="" CODE_SIGNING_ALLOWED=NO \

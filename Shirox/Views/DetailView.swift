@@ -1940,10 +1940,7 @@ struct DetailView: View {
             }
             // Don't auto-resume if the user has already finished the episode —
             // tapping a completed row should restart it.
-            let resumeSeconds: Double? = {
-                guard let s = saved, s.totalSeconds > 0 else { return nil }
-                return (s.watchedSeconds / s.totalSeconds) < 0.95 ? s.watchedSeconds : nil
-            }()
+            let resumeSeconds = saved.flatMap { EpisodePlaybackProgress($0).resumeSeconds }
 
             // DownloadItem is not ContinueWatchingItem. Recover the cached
             // chapter identity from saved progress when it exists.

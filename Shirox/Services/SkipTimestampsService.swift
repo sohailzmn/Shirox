@@ -161,9 +161,9 @@ final class SkipTimestampsService {
         // This is intentionally strict to avoid skipping dialogue.
         let anira = aniraSegments
         let database = validated(merge(introdb: introDB, theintrodb: theIntroDB), duration: duration)
-        let introAgrees = Self.agrees(anira.intro, database.intro)
-        let endingAgrees = Self.agrees(anira.credits, database.credits)
-        let recapAgrees = Self.agrees(anira.recap, database.recap)
+        let introAgrees = Self.agrees(anira.intro, database.intro) && Self.agrees(segments.intro, database.intro)
+        let endingAgrees = Self.agrees(anira.credits, database.credits) && Self.agrees(segments.credits, database.credits)
+        let recapAgrees = Self.agrees(anira.recap, database.recap) && Self.agrees(segments.recap, database.recap)
         if duration >= 60 {
             segments.autoSkipIntro = segments.autoSkipIntro || introAgrees
             segments.autoSkipRecap = segments.autoSkipRecap || recapAgrees
@@ -184,34 +184,70 @@ final class SkipTimestampsService {
 
     private func fetchAniSkip(malID: Int, episode: Int, duration: Double) async -> SkipSegments? {
         guard malID > 0, episode > 0, duration >= 60, duration <= 14_400 else { return nil }
+        return await Self.resolveAniSkipSegments(playbackDuration: duration) { requestedDuration in
+            await self.fetchAniSkipData(malID: malID, episode: episode, requestedDuration: requestedDuration)
+        }
+    }
+
+    private func fetchAniSkipData(malID: Int, episode: Int, requestedDuration: Double) async -> Data? {
         var url = URLComponents(string: "https://api.aniskip.com/v2/skip-times/\(malID)/\(episode)")
         url?.queryItems = [
-            URLQueryItem(name: "episodeLength", value: String(format: "%.3f", duration))
+            URLQueryItem(name: "episodeLength", value: String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), requestedDuration))
         ] + ["op", "ed", "recap", "mixed-op", "mixed-ed"].map {
             URLQueryItem(name: "types", value: $0)
         }
         guard let endpoint = url?.url else { return nil }
         var request = URLRequest(url: endpoint)
-        request.timeoutInterval = 6
+        request.timeoutInterval = requestedDuration == 0 ? 3 : 6
         guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              let payload = try? JSONDecoder().decode(AniSkipResponse.self, from: data),
-              payload.found else { return nil }
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+        return data
+    }
+
+    static func resolveAniSkipSegments(
+        playbackDuration: Double, fetch: (Double) async -> Data?
+    ) async -> SkipSegments? {
+        let exact = await fetch(playbackDuration)
+        var result = aniSkipSegments(from: exact, duration: playbackDuration, manualOnly: false)
+        if !Task.isCancelled, result.intro == nil || result.credits == nil {
+            // AniSkip filters by runtime before returning candidates. Query all
+            // cuts to recover close matches for languages with a different edit.
+            let alternate = await fetch(0)
+            let manual = aniSkipSegments(from: alternate, duration: playbackDuration, manualOnly: true)
+            result.intro = result.intro ?? manual.intro
+            result.recap = result.recap ?? manual.recap
+            result.credits = result.credits ?? manual.credits
+        }
+        guard result.intro != nil || result.credits != nil || result.recap != nil else { return nil }
+        result.isDurationVerified = result.autoSkipIntro || result.autoSkipRecap || result.autoNextCredits
+        return result
+    }
+
+    private static func aniSkipSegments(from data: Data?, duration: Double, manualOnly: Bool) -> SkipSegments {
         var result = SkipSegments()
-        for entry in payload.results {
+        guard let data, let payload = try? JSONDecoder().decode(AniSkipResponse.self, from: data), payload.found else {
+            return result
+        }
+        let candidates = manualOnly ? payload.results.sorted {
+            abs(($0.episodeLength ?? .infinity) - duration) < abs(($1.episodeLength ?? .infinity) - duration)
+        } : payload.results
+        for entry in candidates {
             guard PlayerChapterTiming.canOfferManualChapter(entry.episodeLength, playbackDuration: duration),
                   let segment = validSegment(
                     .init(startMs: entry.interval.startTime * 1000,
                           endMs: entry.interval.endTime * 1000),
                     duration: duration
                   ) else { continue }
-            let verified = PlayerChapterTiming.matchesRuntime(entry.episodeLength, playbackDuration: duration)
+            if manualOnly, entry.episodeLength == nil || segment.endMs > duration * 1000 { continue }
+            let verified = !manualOnly && PlayerChapterTiming.matchesRuntime(entry.episodeLength, playbackDuration: duration)
             switch entry.skipType {
             case "op", "mixed-op":
                 if result.intro == nil || verified && !result.autoSkipIntro {
                     result.intro = segment; result.autoSkipIntro = verified
                 }
             case "ed", "mixed-ed":
+                // A match near the middle of a different cut is not useful as credits.
+                if manualOnly, duration - entry.interval.startTime > max(180, duration * 0.1) { continue }
                 if result.credits == nil || verified && !result.autoNextCredits {
                     result.credits = segment; result.autoNextCredits = verified
                 }
@@ -222,10 +258,6 @@ final class SkipTimestampsService {
             default: break
             }
         }
-        guard result.intro != nil || result.credits != nil || result.recap != nil else { return nil }
-        // Different language cuts still get manual buttons. Only an exact-cut
-        // marker can authorize automatic seeking or automatic next-episode.
-        result.isDurationVerified = result.autoSkipIntro || result.autoSkipRecap || result.autoNextCredits
         return result
     }
 
@@ -237,7 +269,7 @@ final class SkipTimestampsService {
         return abs(lStart - rStart) <= 3_000 && abs(lhs.endMs - rhs.endMs) <= 3_000
     }
 
-    private func validSegment(_ segment: SkipSegments.Segment?, duration: Double) -> SkipSegments.Segment? {
+    private static func validSegment(_ segment: SkipSegments.Segment?, duration: Double) -> SkipSegments.Segment? {
         guard let segment, segment.endMs.isFinite else { return nil }
         let start = segment.startMs ?? 0
         guard start.isFinite, start >= 0, segment.endMs > start + 3_000 else { return nil }
@@ -247,10 +279,10 @@ final class SkipTimestampsService {
 
     private func validated(_ segments: SkipSegments, duration: Double) -> SkipSegments {
         var result = segments
-        result.intro = validSegment(segments.intro, duration: duration)
-        result.recap = validSegment(segments.recap, duration: duration)
-        result.credits = validSegment(segments.credits, duration: duration)
-        result.preview = validSegment(segments.preview, duration: duration)
+        result.intro = Self.validSegment(segments.intro, duration: duration)
+        result.recap = Self.validSegment(segments.recap, duration: duration)
+        result.credits = Self.validSegment(segments.credits, duration: duration)
+        result.preview = Self.validSegment(segments.preview, duration: duration)
         // Lack of verified source-duration matching means show the manual
         // Skip button but NEVER seek automatically.
         result.isDurationVerified = false

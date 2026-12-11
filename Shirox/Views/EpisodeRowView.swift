@@ -18,7 +18,7 @@ struct EpisodeRowView: View {
     var isSelected: Bool = false
     var downloadState: DownloadState? = nil
 
-    private var isComplete: Bool { (progress ?? 0) >= 0.9 }
+    private var isComplete: Bool { (progress ?? 0) >= EpisodePlaybackProgress.watchedThreshold }
 
     // Adaptive background color that works in both light and dark mode
     private var adaptiveBackground: Color {
@@ -202,11 +202,14 @@ struct EpisodeRowView: View {
 struct EpisodeProgressIndicator: View {
     let record: EpisodePlaybackProgress
     var isWatched = false
+
+    private var isComplete: Bool { isWatched || record.fraction >= EpisodePlaybackProgress.watchedThreshold }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(isWatched ? "Gesehen · \(record.label)" : record.label)
+            Text(isComplete ? "Gesehen · \(record.label)" : record.label)
                 .font(.caption).foregroundStyle(.secondary)
-            ProgressView(value: record.fraction).tint(isWatched || record.fraction >= 0.9 ? .green : .accentColor)
+            ProgressView(value: record.fraction).tint(isComplete ? .green : .accentColor)
         }.accessibilityElement(children: .combine)
     }
 }

@@ -105,6 +105,37 @@ final class EpisodeNavigatorTests: XCTestCase {
         XCTAssertEqual(next?.href, "s2/ep2")
     }
 
+    func testNextAfterTerminalHrefDoesNotReuseAnotherEpisodesNumber() {
+        let episodes = [EpisodeLink(number: 1, href: "s1/ep1"),
+                        EpisodeLink(number: 2, href: "s1/ep2"),
+                        EpisodeLink(number: 3, href: "s2/ep1")]
+        // The player can label S2 E1 as 1 even when the catalogue calls it 3.
+        XCTAssertNil(EpisodeNavigator.next(afterHref: "s2/ep1", orNumber: 1, in: episodes))
+    }
+
+    func testLegacyAniWorldHrefResolvesThroughCanonicalEpisodeIdentity() {
+        let first = EpisodeLink(number: 23, href: "https://aniworld.to/anime/stream/title/staffel-2/episode-1")
+        let last = EpisodeLink(number: 24, href: "https://aniworld.to/anime/stream/title/staffel-2/episode-2")
+        let episodes = [first, last]
+        let firstAlias = "https://aniworld.cc/anime/title/staffel-2/episode-1/"
+        let lastAlias = "https://aniworld.cc/anime/title/staffel-2/episode-2/"
+
+        XCTAssertEqual(EpisodeNavigator.next(afterHref: firstAlias, orNumber: 1, in: episodes), last)
+        XCTAssertEqual(EpisodeNavigator.resolve(href: lastAlias, orNumber: 23, in: episodes), last)
+        XCTAssertNil(EpisodeNavigator.next(afterHref: lastAlias, orNumber: 23, in: episodes))
+    }
+
+    func testUnmatchedSavedHrefCannotRefetchOrAdvanceFromAnotherSeason() {
+        let episodes = [EpisodeLink(number: 1, href: "s1/ep1"), EpisodeLink(number: 2, href: "s1/ep2")]
+        XCTAssertNil(EpisodeNavigator.resolve(href: "s2/ep1", orNumber: 1, in: episodes))
+        XCTAssertNil(EpisodeNavigator.next(afterHref: "s2/ep1", orNumber: 1, in: episodes))
+    }
+
+    func testUnknownModuleHrefDoesNotDiscardEpisodeQuery() {
+        let episodes = [EpisodeLink(number: 1, href: "https://example.test/episode?id=1")]
+        XCTAssertNil(EpisodeNavigator.resolve(href: "https://example.test/episode?id=2", orNumber: 1, in: episodes))
+    }
+
     /// Legacy items (no saved href) on a flat multi-season list: number 1 occurs in both
     /// seasons, so it cannot say which one is playing. Declining beats silently hopping to
     /// season 1 and syncing that episode to AniList.

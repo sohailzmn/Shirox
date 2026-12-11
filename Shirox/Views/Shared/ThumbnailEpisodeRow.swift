@@ -22,7 +22,7 @@ struct ThumbnailEpisodeRow: View {
 
     @State private var isDescriptionExpanded = false
 
-    private var isComplete: Bool { (progress ?? 0) >= 0.9 }
+    private var isComplete: Bool { (progress ?? 0) >= EpisodePlaybackProgress.watchedThreshold }
 
     private var adaptiveBackground: Color {
         #if os(iOS)

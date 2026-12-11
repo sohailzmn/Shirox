@@ -171,8 +171,20 @@ struct EpisodePlaybackProgress: Codable, Equatable {
         if let aniListID { return "anime:\(aniListID):\(episodeNumber)" }
         return "module:\(moduleID ?? ""):\(mediaTitle):\(sourceSeason ?? 0):\(episodeNumber)"
     }
+    static var watchedThreshold: Double {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: "watchedPercentage") != nil else { return 0.9 }
+        let percentage = defaults.double(forKey: "watchedPercentage")
+        return (50...100).contains(percentage) ? percentage / 100 : 0.9
+    }
+
     var fraction: Double { totalSeconds.isFinite && watchedSeconds.isFinite && totalSeconds > 0 ? min(max(watchedSeconds / totalSeconds, 0), 1) : 0 }
-    var resumeSeconds: Double? { watchedSeconds.isFinite && totalSeconds.isFinite && totalSeconds > 0 && watchedSeconds > 0 && fraction < 0.95 ? watchedSeconds : nil }
+
+    var resumeSeconds: Double? {
+        guard watchedSeconds.isFinite, totalSeconds.isFinite, totalSeconds > 0, watchedSeconds > 0,
+              fraction < Self.watchedThreshold else { return nil }
+        return watchedSeconds
+    }
     var label: String { "\(Self.time(watchedSeconds)) von \(Self.time(totalSeconds)) · \(Int(fraction * 100)) %" }
     static func time(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds >= 0 else { return "0:00" }
