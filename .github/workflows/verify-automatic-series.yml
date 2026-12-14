@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   ios-tests:
-    runs-on: ${{ inputs.runner_image || 'macos-26' }}
+    runs-on: ${{ inputs.runner_image || 'macos-26-intel' }}
     env:
       SHIROX_LIVE_SOURCE_PROBE: ${{ inputs.live_source_probe && '1' || '0' }}
       SIMULATOR_FAMILY: ${{ startsWith(inputs.runner_image, 'macos-15') && 'iOS-18' || 'iOS-26' }}
