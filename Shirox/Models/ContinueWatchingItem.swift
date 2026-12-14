@@ -100,14 +100,28 @@ extension ContinueWatchingItem {
            let href, !href.isEmpty {
             return PlaybackHistoryIdentity.canonical(itemHref) == PlaybackHistoryIdentity.canonical(href)
         }
+        if let sourceSeason, let href, let season = ModuleSeasonRouting.seasonNumber(for: href),
+           sourceSeason != season { return false }
         return episodeNumber == number
+    }
+
+    /// Keep a single card across catalogue URL changes and renamed modules. Only
+    /// recognised source routes have well-defined episode-to-show mappings.
+    var historyShowHref: String? {
+        for case let href? in [episodeHref, detailHref] where SourceCatalogRouting.kind(for: href) != nil {
+            return PlaybackHistoryIdentity.show(href)
+        }
+        return nil
     }
 }
 
 enum PlaybackHistoryIdentity {
     static func canonical(_ href: String) -> String {
-        guard var url = URLComponents(string: href), let host = url.host?.lowercased() else { return href }
-        switch host.replacingOccurrences(of: "www.", with: "") {
+        // A generic module may identify episodes entirely by query or fragment.
+        // Only the built-in catalogues guarantee that the path identifies them.
+        guard SourceCatalogRouting.kind(for: href) != nil,
+              var url = URLComponents(string: href), let host = url.host?.lowercased() else { return href }
+        switch host.hasPrefix("www.") ? String(host.dropFirst(4)) : host {
         case "s.to", "serienstream.to", "serienstream.cx": url.host = "serienstream.to"
         case "aniworld.to", "aniworld.cc": url.host = "aniworld.to"
         default: url.host = host
@@ -137,8 +151,9 @@ enum PlaybackHistoryIdentity {
             return show(detailHref) == show(otherHref)
         }
         if let moduleID, let otherModule, moduleID != otherModule { return false }
-        return !title.isEmpty && title.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
-            == otherTitle.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+        let trimmed = title.trimmingCharacters(in: .whitespaces)
+        return !trimmed.isEmpty && trimmed.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+            == otherTitle.trimmingCharacters(in: .whitespaces).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
     }
 }
 
@@ -196,8 +211,12 @@ struct EpisodePlaybackProgress: Codable, Equatable {
 
 extension ContinueWatchingItem {
     var usesSourceResume: Bool {
-        localImportName == nil && bookmarkData == nil && URL(string: streamUrl)?.isFileURL != true &&
-        [episodeHref, detailHref].compactMap { $0 }.contains {
+        // Downloaded HLS is served by the app's local proxy. Route it back
+        // through the download manager to obtain a fresh local port.
+        let url = URL(string: streamUrl)
+        guard localImportName == nil, bookmarkData == nil, url?.isFileURL != true,
+              url?.host != "127.0.0.1", url?.host?.lowercased() != "localhost" else { return false }
+        return [episodeHref, detailHref].compactMap { $0 }.contains {
             SourceCatalogRouting.accepts($0, kind: .anime) || SourceCatalogRouting.accepts($0, kind: .series)
         }
     }

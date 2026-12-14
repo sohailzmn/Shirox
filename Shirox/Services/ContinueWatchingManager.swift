@@ -45,6 +45,10 @@ import Combine
     /// At the configured threshold, marks the episode watched and queues the next one.
     /// Enforces the one-item-per-show invariant via removeAllShowItems.
     func save(_ item: ContinueWatchingItem) {
+        // Player swaps and failed starts can briefly report zero or an invalid
+        // clock. Never let those samples replace a usable card or poison JSON.
+        guard item.watchedSeconds.isFinite, item.watchedSeconds > 0,
+              item.totalSeconds.isFinite, item.totalSeconds > 0 else { return }
         recordEpisodeProgress(item)
         Logger.shared.log("[CW] save called: ep=\(item.episodeNumber) streamUrl=\(item.isPlaceholder ? "placeholder" : "inprog") watched=\(item.watchedSeconds)/\(item.totalSeconds) title=\(item.mediaTitle)", type: "Debug")
         var newItems = items
@@ -131,9 +135,11 @@ import Combine
         }
         removeWatchedHref(aniListID: aniListID, moduleId: moduleId,
                           mediaTitle: mediaTitle, episodeHref: episodeHref)
-        items.removeAll {
-            matchesShow($0, aniListID: aniListID, moduleId: moduleId, mediaTitle: mediaTitle)
-            && $0.episodeNumber == episodeNumber
+        let sourceRoute = episodeHref.flatMap { SourceCatalogRouting.kind(for: $0) } != nil
+        items.removeAll { item in
+            guard item.matchesEpisode(number: episodeNumber, href: episodeHref) else { return false }
+            if sourceRoute, let saved = item.episodeHref, !saved.isEmpty { return true }
+            return matchesShow(item, aniListID: aniListID, moduleId: moduleId, mediaTitle: mediaTitle)
         }
         persist()
     }
@@ -141,11 +147,8 @@ import Combine
     /// Removes all watched keys and CW items for a single show.
     func resetProgress(aniListID: Int?, moduleId: String?, mediaTitle: String) {
         clearEpisodeHistory(aniListID: aniListID, moduleId: moduleId, mediaTitle: mediaTitle)
-        if let aid = aniListID {
-            watchedKeys = watchedKeys.filter { !$0.hasPrefix("a:\(aid):") }
-        } else if let mid = moduleId, !mid.isEmpty {
-            let prefix = "m:\(mid):\(mediaTitle):"
-            watchedKeys = watchedKeys.filter { !$0.hasPrefix(prefix) }
+        if let prefix = Self.watchedPrefix(aniListID: aniListID, moduleId: moduleId, mediaTitle: mediaTitle) {
+            watchedKeys = watchedKeys.filter { !$0.hasPrefix(prefix) || Int($0.dropFirst(prefix.count)) == nil }
         }
         if let hrefPrefix = Self.watchedHrefPrefix(aniListID: aniListID, moduleId: moduleId, mediaTitle: mediaTitle) {
             watchedHrefKeys = watchedHrefKeys.filter { !$0.hasPrefix(hrefPrefix) }
@@ -164,11 +167,8 @@ import Combine
         if items.contains(where: { matchesShow($0, aniListID: aniListID, moduleId: moduleId, mediaTitle: mediaTitle) }) {
             return true
         }
-        if let aid = aniListID {
-            return watchedKeys.contains(where: { $0.hasPrefix("a:\(aid):") })
-        }
-        if let mid = moduleId, !mid.isEmpty {
-            return watchedKeys.contains(where: { $0.hasPrefix("m:\(mid):\(mediaTitle):") })
+        if let prefix = Self.watchedPrefix(aniListID: aniListID, moduleId: moduleId, mediaTitle: mediaTitle) {
+            return watchedKeys.contains { $0.hasPrefix(prefix) && Int($0.dropFirst(prefix.count)) != nil }
         }
         return false
     }
@@ -247,12 +247,14 @@ import Combine
                     ) {
                         newItems.insert(placeholder, at: 0)
                     }
-                } else if let existing, let updatedAt = entry.updatedAt {
-                    // Refresh aniListUpdatedAt on existing items so sort order stays current
-                    if let idx = newItems.firstIndex(where: { $0.id == existing.id }) {
-                        newItems[idx].aniListUpdatedAt = updatedAt
-                    }
-                } else if existing == nil {
+                } else if let existing, let idx = newItems.firstIndex(where: { $0.id == existing.id }) {
+                    // A release can make a caught-up card playable even when the
+                    // user's AniList progress and last update haven't changed.
+                    if let updatedAt = entry.updatedAt { newItems[idx].aniListUpdatedAt = updatedAt }
+                    if let availableEpisodes { newItems[idx].availableEpisodes = availableEpisodes }
+                    if let total = media.episodes { newItems[idx].totalEpisodes = total }
+                    newItems[idx].isAiring = isAiring
+                } else {
                     // No local entry — create a placeholder from AniList progress
                     if let placeholder = makePlaceholder(
                         episodeNumber: nextEp,
@@ -412,7 +414,9 @@ import Combine
         // When the in-progress item IS this episode, proceed and replace it with the next placeholder.
         if let current {
             if current.episodeNumber > episodeNumber { persist(); return }
-            if !current.isPlaceholder && current.episodeNumber != episodeNumber { persist(); return }
+            if !current.isPlaceholder && !current.matchesEpisode(number: episodeNumber, href: episodeHref) {
+                persist(); return
+            }
         }
 
         removeAllShowItems(aniListID: aniListID, moduleId: moduleId, mediaTitle: mediaTitle, in: &arr)
@@ -499,8 +503,12 @@ import Combine
         let ref = arr.first(where: {
             matchesShow($0, aniListID: aniListID, moduleId: moduleId, mediaTitle: mediaTitle)
         })
-        // Don't move CW backward — if placeholder already points past episodeNumber, leave it.
-        if let ref, ref.episodeNumber > episodeNumber { persist(); return }
+        // A different season may have the same displayed number. Mark the
+        // selected row, but leave the other season's active card untouched.
+        if let ref, ref.episodeNumber > episodeNumber ||
+            (ref.episodeNumber == episodeNumber && !ref.matchesEpisode(number: episodeNumber, href: episodeHref)) {
+            persist(); return
+        }
         removeAllShowItems(aniListID: aniListID, moduleId: moduleId, mediaTitle: mediaTitle, in: &arr)
 
         // 2. Queue up the NEXT episode (N + 1). makePlaceholder returns nil only for
@@ -671,7 +679,7 @@ import Combine
     private func matchesShow(_ item: ContinueWatchingItem,
                               aniListID: Int?, moduleId: String?, mediaTitle: String) -> Bool {
         if let aid = aniListID { return item.aniListID == aid }
-        if let mid = moduleId { return item.moduleId == mid && item.mediaTitle == mediaTitle }
+        if let mid = moduleId { return item.moduleId == mid && Self.moduleTitle(item.mediaTitle) == Self.moduleTitle(mediaTitle) }
         return false
     }
 
@@ -684,8 +692,16 @@ import Combine
     /// Convenience overload — derives show identifiers from an existing item.
     private func removeAllShowItems(for item: ContinueWatchingItem,
                                      in arr: inout [ContinueWatchingItem]) {
-        removeAllShowItems(aniListID: item.aniListID, moduleId: item.moduleId,
-                           mediaTitle: item.mediaTitle, in: &arr)
+        let show = item.historyShowHref
+        arr.removeAll { existing in
+            if existing.id == item.id { return true }
+            if existing.localImportName != nil || item.localImportName != nil {
+                return existing.localImportName == item.localImportName
+            }
+            if let id = item.aniListID, let other = existing.aniListID { return id == other }
+            if let show, let other = existing.historyShowHref { return show == other }
+            return matchesShow(existing, aniListID: item.aniListID, moduleId: item.moduleId, mediaTitle: item.mediaTitle)
+        }
     }
 
     /// Builds a placeholder (streamUrl: "") for `episodeNumber`.
@@ -708,7 +724,7 @@ import Combine
         let srcAniListID  = source?.aniListID     ?? aniListID
         let srcModuleId   = source?.moduleId      ?? moduleId
         let srcMediaTitle = source?.mediaTitle    ?? mediaTitle
-        let srcDetailHref = source?.detailHref    ?? detailHref
+        let srcDetailHref = source?.detailHref    ?? detailHref ?? source?.historyShowHref
 
         // Use the largest known totalEpisodes — stale module counts are often 1 and would
         // incorrectly cap a multi-episode show if we took the minimum or first-non-nil.
@@ -794,7 +810,7 @@ import Combine
                     aniListID: aniListID, moduleId: moduleId, mediaTitle: mediaTitle,
                     imageUrl: imageUrl, totalEpisodes: totalEpisodes ?? existing.totalEpisodes,
                     availableEpisodes: availableEpisodes, isAiring: isAiring ?? existing.isAiring, detailHref: detailHref ?? existing.detailHref,
-                    id: existing.id
+                    lastWatchedAt: existing.lastWatchedAt, id: existing.id
                 ) {
                     arr.insert(updated, at: 0)
                 } else {
@@ -815,22 +831,9 @@ import Combine
 
         // Case 3: no CW entry — check if user has watched episodes and there's a new one waiting
         // Find the highest episode the user has watched for this show
-        let highestWatched: Int = {
-            if let aid = aniListID {
-                let prefix = "a:\(aid):"
-                return watchedKeys
-                    .filter { $0.hasPrefix(prefix) }
-                    .compactMap { Int($0.dropFirst(prefix.count)) }
-                    .max() ?? 0
-            } else if let mid = moduleId, !mid.isEmpty {
-                let prefix = "m:\(mid):\(mediaTitle):"
-                return watchedKeys
-                    .filter { $0.hasPrefix(prefix) }
-                    .compactMap { Int($0.dropFirst(prefix.count)) }
-                    .max() ?? 0
-            }
-            return 0
-        }()
+        guard let prefix = Self.watchedPrefix(aniListID: aniListID, moduleId: moduleId, mediaTitle: mediaTitle) else { return }
+        let highestWatched = watchedKeys.lazy.filter { $0.hasPrefix(prefix) }
+            .compactMap { Int($0.dropFirst(prefix.count)) }.max() ?? 0
 
         guard highestWatched > 0 else { return }  // user hasn't watched anything yet
         let nextEp = highestWatched + 1
@@ -863,14 +866,21 @@ import Combine
                           mediaTitle: item.mediaTitle, episodeHref: item.episodeHref)
     }
 
-    private static func watchedKey(aniListID: Int?, moduleId: String?,
-                                    mediaTitle: String, episodeNumber: Int) -> String? {
-        if let aid = aniListID { return "a:\(aid):\(episodeNumber)" }
+    private static func moduleTitle(_ title: String) -> String {
+        title.trimmingCharacters(in: .whitespaces).lowercased()
+    }
+
+    private static func watchedPrefix(aniListID: Int?, moduleId: String?, mediaTitle: String) -> String? {
+        if let aid = aniListID { return "a:\(aid):" }
         if let mid = moduleId, !mid.isEmpty {
-            let canonical = mediaTitle.trimmingCharacters(in: .whitespaces).lowercased()
-            return "m:\(mid):\(canonical):\(episodeNumber)"
+            return "m:\(mid):\(moduleTitle(mediaTitle)):"
         }
         return nil
+    }
+
+    private static func watchedKey(aniListID: Int?, moduleId: String?,
+                                    mediaTitle: String, episodeNumber: Int) -> String? {
+        watchedPrefix(aniListID: aniListID, moduleId: moduleId, mediaTitle: mediaTitle).map { $0 + String(episodeNumber) }
     }
 
     /// Season-unique watched marker for one episode, namespaced by show identity so a whole
@@ -879,20 +889,15 @@ import Combine
     private static func watchedHrefKey(aniListID: Int?, moduleId: String?,
                                         mediaTitle: String, episodeHref: String?) -> String? {
         guard let href = episodeHref, !href.isEmpty else { return nil }
-        if let aid = aniListID { return "ah:\(aid):\(href)" }
-        if let mid = moduleId, !mid.isEmpty {
-            let canonical = mediaTitle.trimmingCharacters(in: .whitespaces).lowercased()
-            return "mh:\(mid):\(canonical):\(href)"
-        }
-        return nil
+        return watchedHrefPrefix(aniListID: aniListID, moduleId: moduleId, mediaTitle: mediaTitle)
+            .map { $0 + PlaybackHistoryIdentity.canonical(href) }
     }
 
     /// The prefix shared by every href marker of a show — used to test/clear them in bulk.
     private static func watchedHrefPrefix(aniListID: Int?, moduleId: String?, mediaTitle: String) -> String? {
         if let aid = aniListID { return "ah:\(aid):" }
         if let mid = moduleId, !mid.isEmpty {
-            let canonical = mediaTitle.trimmingCharacters(in: .whitespaces).lowercased()
-            return "mh:\(mid):\(canonical):"
+            return "mh:\(mid):\(moduleTitle(mediaTitle)):"
         }
         return nil
     }
@@ -1087,7 +1092,9 @@ import Combine
     private func runLegacyDataMigration() async {
         // Re-key module entries stored with non-canonical (mixed-case/padded) mediaTitle.
         let nonCanonicalModuleKeys = watchedKeys.filter { key in
-            guard key.hasPrefix("m:") else { return false }
+            // A script URL contains a colon. Splitting it as m:module:title:ep
+            // would lowercase its case-sensitive path instead of the title.
+            guard key.hasPrefix("m:"), !key.hasPrefix("m:https://"), !key.hasPrefix("m:http://") else { return false }
             let parts = key.split(separator: ":", maxSplits: 3, omittingEmptySubsequences: false)
             guard parts.count == 4 else { return false }
             let storedTitle = String(parts[2])
@@ -1177,6 +1184,21 @@ import Combine
 
     // MARK: - Backup Restore
 
+    /// Old backups contain raw source URLs in watched markers and stripped
+    /// query strings in progress keys. Rebuild the indexes from the saved
+    /// episode hrefs without changing the saved positions or data version.
+    private func restoreHistoryIndexes(_ hrefKeys: Set<String>, _ records: [String: EpisodePlaybackProgress]) {
+        watchedHrefKeys = Set(hrefKeys.map { key -> String in
+            guard let marker = key.range(of: ":http", options: [.backwards, .caseInsensitive]) else { return key }
+            let start = key.index(after: marker.lowerBound)
+            let href = String(key[start...])
+            guard SourceCatalogRouting.kind(for: href) != nil else { return key }
+            return String(key[..<start]) + PlaybackHistoryIdentity.canonical(href)
+        })
+        episodeProgress = Dictionary(records.values.map { ($0.key, $0) },
+                                     uniquingKeysWith: { $0.updatedAt >= $1.updatedAt ? $0 : $1 })
+    }
+
     /// Replaces all Continue Watching state from a backup: writes storage *and* refreshes
     /// the published properties, because this singleton only ever reads storage once, from
     /// `init`. Stamps the current data version so a later `load()` doesn't treat the
@@ -1187,8 +1209,7 @@ import Combine
                  episodeProgress newEpisodeProgress: [String: EpisodePlaybackProgress] = [:]) {
         items = newItems
         watchedKeys = newWatchedKeys
-        watchedHrefKeys = newWatchedHrefKeys
-        episodeProgress = newEpisodeProgress
+        restoreHistoryIndexes(newWatchedHrefKeys, newEpisodeProgress)
         for item in newItems { recordEpisodeProgress(item) }
         UserDefaults.standard.set(Self.currentDataVersion, forKey: Keys.dataVersion)
         persist()
@@ -1218,14 +1239,11 @@ import Combine
         }
         // Additive field introduced without a data-version bump — absent for existing installs,
         // which simply start with no href markers and keep the legacy number-key behavior.
-        if let hdata = UserDefaults.standard.data(forKey: Keys.watchedHrefs),
-           let hdecoded = try? JSONDecoder().decode(Set<String>.self, from: hdata) {
-            watchedHrefKeys = hdecoded
-        }
-        if let data = UserDefaults.standard.data(forKey: Keys.episodeProgress),
-           let records = try? JSONDecoder().decode([String: EpisodePlaybackProgress].self, from: data) {
-            episodeProgress = records
-        }
+        let hrefKeys = UserDefaults.standard.data(forKey: Keys.watchedHrefs)
+            .flatMap { try? JSONDecoder().decode(Set<String>.self, from: $0) }
+        let records = UserDefaults.standard.data(forKey: Keys.episodeProgress)
+            .flatMap { try? JSONDecoder().decode([String: EpisodePlaybackProgress].self, from: $0) }
+        restoreHistoryIndexes(hrefKeys ?? [], records ?? [:])
         for item in items { recordEpisodeProgress(item) }
     }
 }
@@ -1265,11 +1283,19 @@ extension ContinueWatchingManager {
 
     private func clearEpisodeHistory(aniListID: Int?, moduleId: String?, mediaTitle: String,
                                      episodeNumber: Int? = nil, episodeHref: String? = nil) {
-        episodeProgress = episodeProgress.filter { _, record in
+        let target = episodeHref.flatMap { $0.isEmpty ? nil : PlaybackHistoryIdentity.canonical($0) }
+        let season = episodeHref.flatMap { ModuleSeasonRouting.seasonNumber(for: $0) }
+        let sourceRoute = episodeHref.flatMap { SourceCatalogRouting.kind(for: $0) } != nil
+        episodeProgress = episodeProgress.filter { key, record in
+            if let target, let saved = record.episodeHref, !saved.isEmpty {
+                guard key == "href:" + target else { return true }
+                if sourceRoute { return false }
+            }
             guard PlaybackHistoryIdentity.matches(aniListID: aniListID, moduleID: moduleId, title: mediaTitle,
                 detailHref: nil, otherID: record.aniListID, otherModule: record.moduleID,
                 otherTitle: record.mediaTitle, otherHref: nil) else { return true }
-            if let episodeHref, let saved = record.episodeHref { return PlaybackHistoryIdentity.canonical(episodeHref) != PlaybackHistoryIdentity.canonical(saved) }
+            if let target, key == "href:" + target { return false }
+            if let season, let savedSeason = record.sourceSeason, season != savedSeason { return true }
             return episodeNumber.map { $0 != record.episodeNumber } ?? false
         }
     }

@@ -45,6 +45,37 @@ enum PlaybackLanguagePolicy {
         }
     }
 
+    /// A host name or a shared title like "1080p" says nothing about the
+    /// language of the next episode. Keep the prior host only within a tier.
+    static func preferredStream(in streams: [StreamResult], current: StreamResult,
+                                recovering: Bool = false) -> StreamResult? {
+        let prepared = streams.map { prepare($0) }
+        let best = prepared.compactMap { priority($0) }.min()
+        let pool = prepared.filter { priority($0) == best }
+        let sameMode = pool.filter { ($0.subtitle != nil) == (current.subtitle != nil) }
+        if recovering {
+            let candidates = sameMode.isEmpty ? pool : sameMode
+            return candidates.first { $0.url.host != current.url.host } ?? candidates.first
+        }
+        return sameMode.first { $0.title == current.title }
+            ?? pool.first { $0.title == current.title }
+            ?? sameMode.first ?? pool.first
+    }
+
+    static func needsBackfill(_ stream: StreamResult, availableCount: Int) -> Bool {
+        guard priority(stream) == nil, !stream.isHardsub else { return false }
+        return availableCount == 1 || (stream.allSubtitles == nil && stream.subtitleURL == nil)
+    }
+
+    static func defaultTrack(stream: StreamResult, tracks: [SubtitleTrack]) -> SubtitleTrack? {
+        // A preflighted fallback may be English because the German URL was dead.
+        if let url = stream.subtitleURL { return tracks.first { $0.url == url } }
+        guard !stream.isHardsub else { return nil }
+        return tracks.first { code($0.language ?? $0.title) == "de" }
+            ?? tracks.first { code($0.language ?? $0.title) == "en" }
+            ?? tracks.first
+    }
+
     static func label(_ stream: StreamResult) -> String {
         switch priority(prepare(stream)) {
         case 0: return "Deutsche Tonspur"

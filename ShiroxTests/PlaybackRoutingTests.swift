@@ -22,6 +22,98 @@ import UIKit
 ///    Now Playing had the same problem in reverse — it published the local player's rate and
 ///    clock, so Control Center showed "paused, 0:00" over a movie the TV was happily playing.
 final class PlaybackRoutingTests: XCTestCase {
+    @MainActor func testSourceRefreshPreservesArtworkAndLastSuccessfulRows() throws {
+        let catalog = SourceCatalog()
+        var title = CatalogTitle(id: "source-id", remoteID: 0, kind: .series, name: "Serie",
+                                 poster: "poster", backdrop: "hero", synopsis: "Inhalt")
+        catalog.publish([title], kind: .series)
+        catalog.publish([], kind: .series)
+        XCTAssertEqual(catalog.rows.first?.titles.first?.name, "Serie")
+        XCTAssertEqual(catalog.errors.count, 1)
+        title.poster = ""; title.backdrop = nil; title.synopsis = "Aktuell"
+        catalog.publish([title, title], kind: .series)
+        let row = try XCTUnwrap(catalog.rows.first)
+        XCTAssertEqual(row.titles.count, 1)
+        XCTAssertEqual(row.titles.first?.poster, "poster")
+        XCTAssertEqual(row.titles.first?.backdrop, "hero")
+        XCTAssertEqual(row.titles.first?.synopsis, "Aktuell")
+    }
+
+    func testBufferingCannotMoveTheLastCheckpointOrOverwriteResume() {
+        var saved = 845.0
+        func check(_ position: Double, pending: Double? = nil, periodic: Bool = true) -> Double? {
+            PlaybackRouting.checkpoint(position: position, duration: 1422,
+                lastSaved: saved, pendingResume: pending, periodic: periodic)
+        }
+        for sample in [0, 0.1, 0, Double.nan, Double.infinity] {
+            if let value = check(sample) { saved = value }
+        }
+        XCTAssertEqual(saved, 845)
+        XCTAssertEqual(PlaybackRouting.recoveryPosition(position: 0, lastSaved: saved, pendingResume: nil), 845)
+        XCTAssertEqual(PlaybackRouting.recoveryPosition(position: 0, lastSaved: saved, pendingResume: 940), 940)
+        XCTAssertNil(check(2, pending: 845, periodic: false))
+        XCTAssertNil(check(849))
+        XCTAssertEqual(check(849, periodic: false), 849)
+        XCTAssertEqual(check(50), 50)
+    }
+
+    func testNextAndRecoveryPreferGermanToAMatchingHostOrSubtitleFlag() throws {
+        let url = try XCTUnwrap(URL(string: "https://media.example/streams"))
+        let current = StreamResult(title: "A", url: url, headers: [:], audioLanguage: "de")
+        let sub = StreamResult(title: "A", url: url.appendingPathComponent("sub"), headers: [:],
+                               audioLanguage: "ja", subtitleLanguage: "de", isHardsub: true)
+        let dubbed = StreamResult(title: "B", url: url.appendingPathComponent("dub"), headers: [:], audioLanguage: "de")
+        let english = StreamResult(title: "A", url: url.appendingPathComponent("en"), headers: [:],
+                                   audioLanguage: "ja", subtitleLanguage: "en", isHardsub: true)
+        for recovering in [true, false] {
+            XCTAssertEqual(PlaybackLanguagePolicy.preferredStream(in: [sub, dubbed], current: current, recovering: recovering)?.url, dubbed.url)
+            XCTAssertEqual(PlaybackLanguagePolicy.preferredStream(in: [english, sub], current: current, recovering: recovering)?.url, sub.url)
+        }
+        XCTAssertFalse(PlaybackLanguagePolicy.needsBackfill(dubbed, availableCount: 1))
+        XCTAssertFalse(PlaybackLanguagePolicy.needsBackfill(sub, availableCount: 1))
+        XCTAssertTrue(PlaybackLanguagePolicy.needsBackfill(StreamResult(title: "old", url: url, headers: [:]), availableCount: 1))
+        XCTAssertNil(PlaybackLanguagePolicy.preferredStream(in: [], current: current))
+    }
+
+    func testSubtitleSelectionRespectsVerifiedFallbackAndNeverCarriesAnOldTrack() throws {
+        let url = try XCTUnwrap(URL(string: "https://media.example/1"))
+        let de = SubtitleTrack(title: "Deutsch", url: url.appendingPathComponent("de"), headers: [:])
+        let en = SubtitleTrack(title: "English", url: url.appendingPathComponent("en"), headers: [:])
+        var stream = StreamResult(title: "B", url: url, headers: [:])
+        XCTAssertEqual(PlaybackLanguagePolicy.defaultTrack(stream: stream, tracks: [en, de]), de)
+        stream.isHardsub = true
+        XCTAssertNil(PlaybackLanguagePolicy.defaultTrack(stream: stream, tracks: [en, de]))
+        let verified = StreamResult(title: "A", url: url, headers: [:], subtitle: en.url.absoluteString)
+        XCTAssertEqual(PlaybackLanguagePolicy.defaultTrack(stream: verified, tracks: [de, en]), en)
+        XCTAssertNil(PlaybackLanguagePolicy.defaultTrack(stream: verified, tracks: [de]))
+    }
+
+    func testOfflineResumeAndNextNeverTakeTheSameNumberInAnotherSeason() {
+        let show = "https://serienstream.to/serie/example"
+        func file(season: Int, number: Int) -> DownloadItem {
+            DownloadItem(id: UUID(), mediaTitle: "Example", episodeNumber: number, episodeTitle: nil,
+                imageUrl: "", aniListID: nil, moduleId: "test", detailHref: show,
+                episodeHref: "\(show)/staffel-\(season)/episode-\(number)", streamTitle: "A",
+                streamURL: nil, headers: [:], subtitleURL: nil, subtitleHeaders: nil, state: .completed,
+                progress: 1, error: nil, fileName: "file", relativeSubtitlePath: nil, createdAt: .now,
+                completedAt: nil, taskIdentifier: nil)
+        }
+        let first = file(season: 1, number: 2)
+        let second = file(season: 2, number: 2)
+        let alias = "https://s.to/serie/stream/example/staffel-2/episode-2"
+        func match(_ items: [DownloadItem], href: String? = nil, following: String? = nil) -> UUID? {
+            DownloadEpisodeMatch.find(in: items, mediaTitle: "Example", episodeNumber: 2, aniListID: nil,
+                                      moduleId: "test", episodeHref: href, following: following)?.id
+        }
+        XCTAssertEqual(match([first, second], href: alias), second.id)
+        XCTAssertNil(match([first], href: alias))
+        XCTAssertNil(match([first, second]))
+        XCTAssertEqual(match([first]), first.id)
+        XCTAssertEqual(match([first, second], following: show + "/staffel-2/episode-1"), second.id)
+        XCTAssertNil(match([first], following: show + "/staffel-2/episode-1"))
+        XCTAssertNil(match([first, second], following: show + "-other/staffel-2/episode-1"))
+    }
+
     @MainActor func testAniSkipFillsMissingChaptersFromNearbyCutsWithoutTrustingThemForAutomaticSeek() async throws {
         let exact = Data("""
             {"found": true, "results": [
@@ -38,7 +130,13 @@ final class PlaybackRoutingTests: XCTestCase {
             """.utf8)
         var requests: [Double] = []
 
-        let resolved = await SkipTimestampsService.resolveAniSkipSegments(playbackDuration: 1296) { length in
+        var opening: SkipSegments?
+        let resolved = await SkipTimestampsService.resolveAniSkipSegments(playbackDuration: 1296, onOpening: { opening = $0 }) { length in
+            if length == 0 {
+                XCTAssertEqual(opening?.intro?.startMs, 42_000)
+                XCTAssertNil(opening?.credits)
+                XCTAssertEqual(opening?.isDurationVerified, true)
+            }
             requests.append(length)
             return length == 0 ? alternate : exact
         }
@@ -317,9 +415,11 @@ final class PlaybackRoutingTests: XCTestCase {
             detailHref: nil, watchedSeconds: 840, totalSeconds: 3600, lastWatchedAt: .now)
         let record = EpisodePlaybackProgress(saved)
         for width in [CGFloat(390), CGFloat(1024)] {
-            let size = CGSize(width: width, height: 500)
+            let size = CGSize(width: width, height: 680)
             let root = VStack(alignment: .leading, spacing: 20) {
                 Text("Staffel 2 · Folge 3").font(.title.bold())
+                ContinueWatchingCardDisplay(item: saved, info: ContinueWatchingCardInfo(saved))
+                    .frame(width: 212)
                 EpisodeProgressIndicator(record: record)
                 EpisodeRowView(episode: EpisodeLink(number: 3, href: "fixture/episode-3"),
                     progress: record.fraction, progressDetail: record, onTap: {})

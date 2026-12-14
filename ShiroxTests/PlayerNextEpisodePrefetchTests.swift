@@ -6,6 +6,12 @@ import XCTest
 /// The prefetch fires once per episode at the `watchedPercentage` threshold, but only when a
 /// next-episode loader actually exists, and never twice. This pins down exactly that.
 final class PlayerNextEpisodePrefetchTests: XCTestCase {
+    func testShortEpisodeDoesNotPrefetchItsSuccessorAtLaunch() {
+        XCTAssertFalse(PlayerNextEpisodePrefetch.shouldStart(progress: 0, threshold: 0.9,
+            hasLoader: true, alreadyStarted: false, remainingSeconds: 100, creditsStart: 93, currentTime: 0))
+        XCTAssertTrue(PlayerNextEpisodePrefetch.shouldStart(progress: 0.65, threshold: 0.9,
+            hasLoader: true, alreadyStarted: false, remainingSeconds: 35))
+    }
 
     // MARK: Fires once, at/after the threshold
 

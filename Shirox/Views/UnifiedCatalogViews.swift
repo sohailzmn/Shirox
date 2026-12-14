@@ -169,6 +169,7 @@ struct CatalogDetailScreen: View {
         return value
     }
     @State private var sourceEpisodes: [EpisodeLink] = []
+    @State private var sourceIndex: [Int: [Int: EpisodeLink]] = [:]
     @ObservedObject private var availability = CatalogAvailabilityStore.shared
     @ObservedObject private var watchlist = CatalogWatchlist.shared
 
@@ -178,15 +179,18 @@ struct CatalogDetailScreen: View {
         history.latestItem(aniListID: title.anime?.provider == .anilist ? title.anime?.id : nil,
                            moduleId: title.moduleID, mediaTitle: title.name, detailHref: title.sourceHref)
     }
+    private var firstEpisode: Int { title.sourceHref == nil ? 1 : (episodes.first?.number ?? 1) }
     private var resumeLabel: String {
-        guard let item = savedItem else { return title.kind == .movie ? "Abspielen" : "Folge 1 abspielen" }
-        let s = item.sourceSeason ?? item.episodeHref.flatMap { ModuleSeasonRouting.seasonNumber(for: $0) } ?? 1
-        let e = item.sourceEpisode ?? item.episodeHref.flatMap { ModuleSeasonRouting.episodeNumber(for: $0) } ?? item.episodeNumber
+        guard let item = savedItem else { return title.kind == .movie ? "Abspielen" : "Folge \(firstEpisode) abspielen" }
+        if item.isPlaceholder, item.sourceReferenceOnly == true, item.episodeHref == nil {
+            return "Nächste Folge abspielen"
+        }
+        let s = item.episodeHref.flatMap { ModuleSeasonRouting.seasonNumber(for: $0) } ?? item.sourceSeason ?? 1
+        let e = item.episodeHref.flatMap { ModuleSeasonRouting.episodeNumber(for: $0) } ?? item.sourceEpisode ?? item.episodeNumber
         return "\(item.watchedSeconds > 0 ? "Weiterschauen" : "Abspielen") · S\(s) F\(e)"
     }
     private func sourceLink(_ number: Int) -> EpisodeLink? {
-        sourceEpisodes.first { (ModuleSeasonRouting.seasonNumber(for: $0.href) ?? 1) == season &&
-            (ModuleSeasonRouting.episodeNumber(for: $0.href) ?? Int($0.number)) == number }
+        sourceIndex[season]?[number]
     }
     private func record(_ number: Int) -> EpisodePlaybackProgress? {
         history.episodeRecord(aniListID: title.anime?.provider == .anilist ? title.anime?.id : nil,
@@ -207,7 +211,7 @@ struct CatalogDetailScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 CatalogHero(title: displayedTitle, showsAction: false)
-                VStack(alignment: .leading, spacing: 16) {
+                LazyVStack(alignment: .leading, spacing: 16) {
                     Text(title.name).font(.title.bold())
                     Text([title.kind.label, title.year].compactMap { $0 }.joined(separator: " · ")).foregroundStyle(.secondary)
                     Text(availability.state(title.id).label).font(.caption)
@@ -222,7 +226,7 @@ struct CatalogDetailScreen: View {
                     }
                     Button {
                         if let item = savedItem { AutomaticPlaybackCoordinator.shared.resume(item) }
-                        else { play(episode: 1) }
+                        else { play(episode: firstEpisode) }
                     } label: {
                         Label(resumeLabel, systemImage: "play.fill")
                             .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
@@ -268,24 +272,29 @@ struct CatalogDetailScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .task {
-            if let href = title.sourceHref, let module = BundledUnifiedSource.module {
+            if let href = title.sourceHref, let bundled = BundledUnifiedSource.module {
+                let module = SourceModuleRevision.effective(ModuleManager.shared.modules.first { $0.id == bundled.id } ?? bundled)
                 do {
                     let runner = ModuleJSRunner(); runner.allowsVerificationPrompt = false; try await runner.load(module: module)
+                    sourceEpisodes = try await PlaybackDeadline.run(seconds: 25) { try await runner.fetchEpisodes(url: href) }
+                    let groups = DetailEpisodeSequence.index(sourceEpisodes)
+                    sourceIndex = groups
+                    seasons = groups.keys.sorted().map { CatalogSeason(number: $0, name: "Staffel \($0)", episodeCount: groups[$0]?.count ?? 0) }
+                    let savedSeason = savedItem?.episodeHref.flatMap { ModuleSeasonRouting.seasonNumber(for: $0) } ?? savedItem?.sourceSeason
+                    season = savedSeason.flatMap { groups[$0] == nil ? nil : $0 } ?? seasons.first?.number ?? 1
+                    await loadEpisodes()
+                    if sourceEpisodes.isEmpty { error = "Die Quelle hat keine Folgen geliefert. Bitte später erneut versuchen." }
+                    // Artwork and synopsis are optional. A slow metadata request
+                    // must not delay the episode picker or the Play button.
                     sourceMetadata = try? await PlaybackDeadline.run(seconds: 6) {
                         try await runner.sourceMetadata(url: href)
                     }
-                    sourceEpisodes = try await PlaybackDeadline.run(seconds: 25) { try await runner.fetchEpisodes(url: href) }
-                    let groups = Dictionary(grouping: sourceEpisodes) { ModuleSeasonRouting.seasonNumber(for: $0.href) ?? 1 }
-                    seasons = groups.keys.sorted().map { CatalogSeason(number: $0, name: "Staffel \($0)", episodeCount: groups[$0]?.count ?? 0) }
-                    season = savedItem?.sourceSeason ?? savedItem?.episodeHref.flatMap { ModuleSeasonRouting.seasonNumber(for: $0) } ?? seasons.first?.number ?? 1
-                    await loadEpisodes()
-                    if sourceEpisodes.isEmpty { error = "Die Quelle hat keine Folgen geliefert. Bitte später erneut versuchen." }
                 } catch { self.error = error.localizedDescription }
                 return
             }
             do {
                 seasons = try await UnifiedCatalog.shared.seasons(title)
-                if let saved = savedItem { season = saved.sourceSeason ?? saved.episodeHref.flatMap { ModuleSeasonRouting.seasonNumber(for: $0) } ?? 1 }
+                if let saved = savedItem { season = saved.episodeHref.flatMap { ModuleSeasonRouting.seasonNumber(for: $0) } ?? saved.sourceSeason ?? 1 }
                 await loadEpisodes()
             }
             catch { self.error = error.localizedDescription }
@@ -303,8 +312,7 @@ struct CatalogDetailScreen: View {
 
     private func loadEpisodes() async {
         if title.sourceHref != nil {
-            episodes = sourceEpisodes.filter { (ModuleSeasonRouting.seasonNumber(for: $0.href) ?? 1) == season }.map { link in
-                let number = ModuleSeasonRouting.episodeNumber(for: link.href) ?? Int(link.number)
+            episodes = (sourceIndex[season]?.keys.sorted() ?? []).map { number in
                 return CatalogEpisode(number: number, name: "Folge \(number)", airDate: nil, knownReleased: true)
             }
             return
@@ -320,13 +328,24 @@ struct CatalogDetailScreen: View {
     private func play(episode: Int) {
         guard !loading else { return }
         error = nil; loading = true
+        // The selected row has already been resolved. Reuse its exact route
+        // instead of fetching the season a second time on each tap.
+        let episodeHref = sourceLink(episode).flatMap { link -> String? in
+            guard let detail = title.sourceHref, SourceCatalogRouting.accepts(link.href, kind: title.kind),
+                  PlaybackHistoryIdentity.show(link.href) == PlaybackHistoryIdentity.show(detail),
+                  ModuleSeasonRouting.seasonNumber(for: link.href) == season,
+                  ModuleSeasonRouting.episodeNumber(for: link.href) == episode else { return nil }
+            return link.href
+        }
+        let progress = record(episode)
         let request = AutomaticPlaybackRequest(catalogID: title.id, title: title.name,
                                                aliases: [title.originalName].compactMap { $0 }, kind: title.kind,
                                                animeID: title.anime?.provider == .anilist ? title.anime?.id : nil,
                                                seasonIsExplicit: title.sourceHref != nil || title.kind != .anime,
-                                               season: season, episode: episode, detailHref: title.sourceHref, moduleID: title.moduleID,
-                                               preferredStreamTitle: record(episode)?.streamTitle ?? savedItem?.streamTitle,
-                                               isResume: record(episode)?.resumeSeconds != nil)
+                                               season: season, episode: episode, detailHref: title.sourceHref,
+                                               episodeHref: episodeHref, moduleID: title.moduleID,
+                                               preferredStreamTitle: progress?.streamTitle ?? savedItem?.streamTitle,
+                                               isResume: progress?.resumeSeconds != nil)
         #if os(iOS)
         PlayerPresenter.shared.presentResolvingEpisode(title: title.name, episode: episode, artwork: title.poster ?? "", onResolve: {
             defer { loading = false }
@@ -342,10 +361,13 @@ struct CatalogDetailScreen: View {
     }
     @MainActor private func launch(_ request: AutomaticPlaybackRequest) async throws {
         let result = try await AutomaticPlaybackCoordinator.shared.resolve(request)
+        try Task.checkCancellation()
         ModuleManager.shared.selectModule(result.module)
-        let available = title.anime?.airedOrAnnouncedEpisodes ?? result.episodes.count
-        let total = title.anime?.episodes ?? (title.sourceHref != nil ? result.episodes.count : seasons.first(where: { $0.number == season })?.episodeCount) ?? result.episodes.count
-        let context = PlayerContext(mediaTitle: title.name, episodeNumber: title.anime != nil ? request.episode : Int(result.episode.number), episodeTitle: nil,
+        let sequence = DetailEpisodeSequence(playing: result.episode, displayed: sourceEpisodes, resolved: result.episodes)
+        let trackedSeason = title.anime != nil
+        let available = title.anime?.airedOrAnnouncedEpisodes ?? sequence.episodes.count
+        let total = title.anime?.episodes ?? (title.sourceHref != nil ? sequence.episodes.count : seasons.first(where: { $0.number == request.season })?.episodeCount) ?? sequence.episodes.count
+        let context = PlayerContext(mediaTitle: title.name, episodeNumber: trackedSeason ? request.episode : Int(sequence.playing.number), episodeTitle: nil,
                                     imageUrl: title.poster ?? "", aniListID: title.anime?.provider == .anilist ? title.anime?.id : nil,
                                     malID: title.anime?.idMal, moduleId: result.module.id, totalEpisodes: total,
                                     availableEpisodes: available, isAiring: total > available,
@@ -355,30 +377,32 @@ struct CatalogDetailScreen: View {
                                     detailHref: result.detailHref, episodeHref: result.episode.href, streamTitle: result.selected.title,
                                     workingDetailHref: result.detailHref, thumbnailUrl: nil)
         let refresh: StreamRefetchLoader = { number, href in
-            guard let exact = EpisodeNavigator.resolve(href: href, orNumber: number, in: result.episodes + [result.episode]) else { return [] }
+            guard let exact = EpisodeNavigator.resolve(href: href, orNumber: number, in: sequence.episodes) else { return [] }
             let runner = ModuleJSRunner(); try await runner.load(module: result.module)
             return try await AutomaticPlaybackCoordinator.shared.streams(runner: runner, episodeHref: exact.href, legacyModule: result.module,
                 preferredStreamTitle: result.selected.title, isResume: true)
         }
-        var anchor = result.episode.href
-        let sourceOffset = (ModuleSeasonRouting.episodeNumber(for: anchor) ?? Int(result.episode.number)) - context.episodeNumber
-        let sourceSeason = ModuleSeasonRouting.seasonNumber(for: anchor)
+        var anchor = sequence.playing.href
+        let limit = trackedSeason ? title.anime?.episodes : nil
+        let hasNext = DetailEpisodeSequence.next(after: anchor, number: context.episodeNumber,
+            in: sequence.episodes, trackedSeason: trackedSeason, limit: limit) != nil
         let next: WatchNextLoader = { number in
-            guard let step = EpisodeNavigator.next(afterHref: anchor, orNumber: number, in: result.episodes) else { return nil }
-            if title.anime != nil, ModuleSeasonRouting.seasonNumber(for: step.href) != sourceSeason { return nil }
+            guard let step = DetailEpisodeSequence.next(after: anchor, number: number,
+                in: sequence.episodes, trackedSeason: trackedSeason, limit: limit) else { return nil }
             let runner = ModuleJSRunner(); try await runner.load(module: result.module)
-            let streams = try await AutomaticPlaybackCoordinator.shared.streams(runner: runner, episodeHref: step.href, legacyModule: result.module,
+            let streams = try await AutomaticPlaybackCoordinator.shared.streams(runner: runner, episodeHref: step.episode.href, legacyModule: result.module,
                 preferredStreamTitle: result.selected.title, isResume: true)
-            anchor = step.href
-            let progressNumber = title.anime != nil ? (ModuleSeasonRouting.episodeNumber(for: step.href) ?? Int(step.number)) - sourceOffset : Int(step.number)
-            return (streams: streams, episodeNumber: progressNumber, episodeHref: step.href)
+            try Task.checkCancellation()
+            guard !streams.isEmpty else { return nil }
+            anchor = step.episode.href
+            return (streams: streams, episodeNumber: step.number, episodeHref: step.episode.href)
         }
         #if os(iOS)
         PlayerPresenter.shared.presentPlayer(stream: result.selected, streams: result.streams, context: context,
-                                             onWatchNext: next, onStreamExpired: refresh)
+                                             onWatchNext: hasNext ? next : nil, onStreamExpired: refresh)
         #elseif os(macOS)
         MacPlayerWindowManager.shared.open(stream: result.selected, streams: result.streams, context: context,
-                                          onWatchNext: next, onStreamExpired: refresh)
+                                          onWatchNext: hasNext ? next : nil, onStreamExpired: refresh)
         #endif
     }
 }

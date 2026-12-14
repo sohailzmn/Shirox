@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   ios-tests:
-    runs-on: ${{ inputs.runner_image || 'macos-26-intel' }}
+    runs-on: ${{ inputs.runner_image || 'macos-26' }}
     env:
       SHIROX_LIVE_SOURCE_PROBE: ${{ inputs.live_source_probe && '1' || '0' }}
       SIMULATOR_FAMILY: ${{ startsWith(inputs.runner_image, 'macos-15') && 'iOS-18' || 'iOS-26' }}
@@ -49,7 +49,7 @@ jobs:
       - name: Compile native tests while the simulator migrates
         run: |
           xcodebuild build-for-testing -project Shirox.xcodeproj -scheme Shirox_iOS \
-            -destination 'generic/platform=iOS Simulator' \
+            -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" ONLY_ACTIVE_ARCH=YES \
             -derivedDataPath "$RUNNER_TEMP/SeriesTests" \
             -skipPackagePluginValidation \
             CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGN_ENTITLEMENTS="" CODE_SIGNING_ALLOWED=NO \
@@ -92,6 +92,7 @@ jobs:
             -only-testing:ShiroxTests/PlayerForegroundRecoveryTests \
             -only-testing:ShiroxTests/PlayerNextEpisodePrefetchTests \
             -only-testing:ShiroxTests/ContinueWatchingSeasonMatchTests \
+            -only-testing:ShiroxTests/ContinueWatchingCardTests \
             -only-testing:ShiroxTests/BackupProgressSectionTests \
             CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGN_ENTITLEMENTS="" CODE_SIGNING_ALLOWED=NO \
             > "$RUNNER_TEMP/series-tests.log" 2>&1 || {

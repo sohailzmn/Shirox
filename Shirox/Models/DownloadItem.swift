@@ -57,3 +57,43 @@ struct DownloadItem: Identifiable, Codable {
         fileName?.lowercased().hasSuffix(".m3u8") ?? false
     }
 }
+
+/// A show can have several downloaded "episode 1" files. Resolve a real
+/// episode link ahead of legacy number-only matches, regardless of queue order.
+enum DownloadEpisodeMatch {
+    static func find(in items: [DownloadItem], mediaTitle: String, episodeNumber: Int,
+                     aniListID: Int?, moduleId: String?, streamTitle: String? = nil,
+                     episodeHref: String?, following currentHref: String? = nil) -> DownloadItem? {
+        func preferred(_ choices: [DownloadItem]) -> DownloadItem? {
+            if let streamTitle, let same = choices.first(where: { $0.streamTitle == streamTitle }) { return same }
+            return choices.first
+        }
+        if let currentHref, let season = ModuleSeasonRouting.seasonNumber(for: currentHref),
+           let episode = ModuleSeasonRouting.episodeNumber(for: currentHref) {
+            // Without a catalogue we can prove adjacency within this season only.
+            guard episode < Int.max else { return nil }
+            return preferred(items.filter {
+                ModuleSeasonRouting.seasonNumber(for: $0.episodeHref) == season &&
+                ModuleSeasonRouting.episodeNumber(for: $0.episodeHref) == episode + 1 &&
+                PlaybackHistoryIdentity.show($0.episodeHref) == PlaybackHistoryIdentity.show(currentHref)
+            })
+        }
+        if let href = episodeHref, !href.isEmpty {
+            let exact = items.filter {
+                $0.episodeHref == href && ($0.detailHref != href || $0.episodeNumber == episodeNumber)
+            }
+            if !exact.isEmpty { return preferred(exact) }
+            if SourceCatalogRouting.kind(for: href) != nil, ModuleSeasonRouting.episodeNumber(for: href) != nil {
+                let key = PlaybackHistoryIdentity.canonical(href)
+                return preferred(items.filter { PlaybackHistoryIdentity.canonical($0.episodeHref) == key })
+            }
+        }
+        let legacy = items.filter { item in
+            guard item.episodeNumber == episodeNumber else { return false }
+            if let aniListID, let savedID = item.aniListID { return savedID == aniListID }
+            return item.mediaTitle == mediaTitle && item.moduleId == moduleId
+        }
+        guard Set(legacy.map(\.episodeHref)).count <= 1 else { return nil }
+        return preferred(legacy)
+    }
+}

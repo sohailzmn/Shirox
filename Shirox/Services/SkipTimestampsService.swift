@@ -24,7 +24,7 @@ final class SkipTimestampsService {
     /// a longer secondary lookup may fill missing chapters afterwards.
     func fetchFastSegments(
         malID: Int, episode: Int, playbackDuration: Double,
-        refreshIncomplete: Bool = false
+        refreshIncomplete: Bool = false, onOpening: ((SkipSegments) -> Void)? = nil
     ) async -> SkipSegments? {
         guard malID > 0, episode > 0, playbackDuration.isFinite,
               playbackDuration >= 60, playbackDuration <= 14_400 else { return nil }
@@ -35,7 +35,7 @@ final class SkipTimestampsService {
             return cached
         }
         let result = await fetchAniSkip(
-            malID: malID, episode: episode, duration: playbackDuration)
+            malID: malID, episode: episode, duration: playbackDuration, onOpening: onOpening)
         if let result {
             if fastCache.count >= 100 { fastCache.removeAll() }
             fastCache[key] = result
@@ -182,9 +182,10 @@ final class SkipTimestampsService {
 
     // MARK: - Exact-cut timestamps
 
-    private func fetchAniSkip(malID: Int, episode: Int, duration: Double) async -> SkipSegments? {
+    private func fetchAniSkip(malID: Int, episode: Int, duration: Double,
+                              onOpening: ((SkipSegments) -> Void)? = nil) async -> SkipSegments? {
         guard malID > 0, episode > 0, duration >= 60, duration <= 14_400 else { return nil }
-        return await Self.resolveAniSkipSegments(playbackDuration: duration) { requestedDuration in
+        return await Self.resolveAniSkipSegments(playbackDuration: duration, onOpening: onOpening) { requestedDuration in
             await self.fetchAniSkipData(malID: malID, episode: episode, requestedDuration: requestedDuration)
         }
     }
@@ -205,11 +206,17 @@ final class SkipTimestampsService {
     }
 
     static func resolveAniSkipSegments(
-        playbackDuration: Double, fetch: (Double) async -> Data?
+        playbackDuration: Double, onOpening: ((SkipSegments) -> Void)? = nil, fetch: (Double) async -> Data?
     ) async -> SkipSegments? {
         let exact = await fetch(playbackDuration)
         var result = aniSkipSegments(from: exact, duration: playbackDuration, manualOnly: false)
         if !Task.isCancelled, result.intro == nil || result.credits == nil {
+            // An opening or recap can already be in progress. Don't keep the
+            // user waiting for a second request looking for the ending.
+            if result.intro != nil || result.recap != nil {
+                result.isDurationVerified = result.autoSkipIntro || result.autoSkipRecap || result.autoNextCredits
+                onOpening?(result)
+            }
             // AniSkip filters by runtime before returning candidates. Query all
             // cuts to recover close matches for languages with a different edit.
             let alternate = await fetch(0)

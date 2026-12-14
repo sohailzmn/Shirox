@@ -63,9 +63,107 @@ final class ContinueWatchingSeasonMatchTests: XCTestCase {
         XCTAssertFalse(json.contains("streamUrl")); XCTAssertFalse(json.contains("headers"))
         manager.resetEpisodeProgress(aniListID: nil, moduleId: "mod", mediaTitle: "Show", episodeNumber: 5, episodeHref: one.episodeHref)
         XCTAssertEqual(manager.episodeProgress.count, 1)
+        XCTAssertEqual(manager.items.first?.id, two.id, "Resetting S1 E5 must leave the S2 E5 card intact")
         XCTAssertNotNil(manager.episodeRecord(aniListID: nil, moduleId: "mod", mediaTitle: "Show", episodeNumber: 5, episodeHref: two.episodeHref))
         manager.resetProgress(aniListID: nil, moduleId: "mod", mediaTitle: "Show")
         XCTAssertTrue(manager.episodeProgress.isEmpty)
+    }
+
+    @MainActor private func withEmptyHistory(_ test: (ContinueWatchingManager) throws -> Void) throws {
+        let manager = ContinueWatchingManager.shared
+        let original = try XCTUnwrap(ProgressBackupSection().export())
+        defer { manager.restore(items: original.continueWatching, watchedKeys: original.watchedKeys,
+            watchedHrefKeys: original.watchedHrefKeys, episodeProgress: original.episodeProgress ?? [:]) }
+        manager.restore(items: [], watchedKeys: [], watchedHrefKeys: [])
+        try test(manager)
+    }
+
+    @MainActor func testInvalidPlayerClockCannotEraseAUsableResumePosition() throws {
+        try withEmptyHistory { manager in
+            var item = makeItem(episodeNumber: 22, episodeHref: "show/ep22")
+            manager.save(item)
+            for position in [0, -1, Double.nan, Double.infinity] {
+                item.watchedSeconds = position
+                manager.save(item)
+            }
+            item.watchedSeconds = 12
+            item.totalSeconds = .nan
+            manager.save(item)
+            XCTAssertEqual(manager.items.first?.watchedSeconds, 100)
+            XCTAssertEqual(manager.episodeProgress.values.first?.resumeSeconds, 100)
+        }
+    }
+
+    @MainActor func testSavedShowKeepsOneCardAcrossSourceUpdatesAndSeparatesNamesakes() throws {
+        try withEmptyHistory { manager in
+            let old = "https://s.to/serie/stream/example/staffel-1/episode-5"
+            let new = "https://serienstream.to/serie/example/staffel-1/episode-6"
+            let other = "https://serienstream.to/serie/another/staffel-1/episode-5"
+            manager.save(makeItem(episodeNumber: 5, episodeHref: old, module: "old", title: "Former name"))
+            manager.save(makeItem(episodeNumber: 6, episodeHref: new))
+            XCTAssertEqual(manager.items.map(\.episodeHref), [new])
+            manager.save(makeItem(episodeNumber: 5, episodeHref: other))
+            XCTAssertEqual(manager.items.count, 2)
+            XCTAssertEqual(manager.episodeProgress.count, 3)
+        }
+    }
+
+    @MainActor func testBackupRestoresSourceAliasesAndQueryBasedEpisodePositions() throws {
+        try withEmptyHistory { manager in
+            let old = "https://aniworld.to/anime/stream/show/staffel-1/episode-5?lang=de"
+            let current = "https://aniworld.cc/anime/show/staffel-1/episode-5"
+            let query = "https://example.org/player?episode="
+            let first = makeItem(episodeNumber: 1, episodeHref: query + "1")
+            var second = makeItem(episodeNumber: 2, episodeHref: query + "2")
+            second.watchedSeconds = 200
+            manager.restore(items: [], watchedKeys: [], watchedHrefKeys: ["mh:mod:show:" + old],
+                            episodeProgress: ["href:https://example.org/player": EpisodePlaybackProgress(first)])
+            manager.save(second)
+            XCTAssertTrue(manager.isWatchedHref(aniListID: nil, moduleId: "mod", mediaTitle: "Show", episodeHref: current))
+            XCTAssertFalse(first.matchesEpisode(number: 2, href: second.episodeHref))
+            XCTAssertEqual(manager.episodeRecord(aniListID: nil, moduleId: "mod", mediaTitle: "Show",
+                                                episodeNumber: 1, episodeHref: first.episodeHref)?.resumeSeconds, 100)
+            XCTAssertEqual(manager.episodeRecord(aniListID: nil, moduleId: "mod", mediaTitle: "Show",
+                                                episodeNumber: 2, episodeHref: second.episodeHref)?.resumeSeconds, 200)
+        }
+    }
+
+    @MainActor func testMarkingAnotherSeasonKeepsActiveCardAndResetAcceptsCurrentAlias() throws {
+        try withEmptyHistory { manager in
+            let old = "https://s.to/serie/stream/example/staffel-2/episode-5"
+            let current = "https://serienstream.to/serie/example/staffel-2/episode-5"
+            let previous = "https://serienstream.to/serie/example/staffel-1/episode-5"
+            let active = makeItem(episodeNumber: 5, episodeHref: old)
+            manager.save(active)
+            manager.markWatched(upThrough: 5, aniListID: nil, moduleId: "mod", mediaTitle: "Show", episodeHref: previous)
+            XCTAssertEqual(manager.items.first?.id, active.id)
+            manager.resetEpisodeProgress(aniListID: nil, moduleId: "new", mediaTitle: "Renamed",
+                                         episodeNumber: 15, episodeHref: current)
+            XCTAssertTrue(manager.items.isEmpty)
+            XCTAssertTrue(manager.episodeProgress.isEmpty)
+            XCTAssertTrue(manager.isWatchedHref(aniListID: nil, moduleId: "mod", mediaTitle: "Show", episodeHref: previous))
+        }
+    }
+
+    @MainActor func testCompletedModuleShowQueuesNewReleasesAndResetsAllKeys() throws {
+        try withEmptyHistory { manager in
+            let title = "Dexter: Wiedererwachen"
+            let module = "https://example.org/UnifiedGerman.js"
+            manager.markWatched(aniListID: nil, moduleId: module, mediaTitle: title, episodeNumber: 10,
+                                totalEpisodes: 10, isAiring: false)
+            XCTAssertTrue(manager.items.isEmpty)
+            XCTAssertTrue(manager.hasProgress(aniListID: nil, moduleId: module, mediaTitle: title))
+            manager.notifyNewEpisodesAvailable(aniListID: nil, moduleId: module, mediaTitle: title,
+                                               availableEpisodes: 11, totalEpisodes: 11)
+            let queued = try XCTUnwrap(manager.items.first)
+            XCTAssertEqual(queued.episodeNumber, 11)
+            manager.notifyNewEpisodesAvailable(aniListID: nil, moduleId: module, mediaTitle: title,
+                                               availableEpisodes: 12, totalEpisodes: 12)
+            XCTAssertEqual(manager.items.first?.lastWatchedAt, queued.lastWatchedAt)
+            manager.resetProgress(aniListID: nil, moduleId: module, mediaTitle: "  DEXTER: Wiedererwachen ")
+            XCTAssertTrue(manager.items.isEmpty)
+            XCTAssertFalse(manager.isWatched(aniListID: nil, moduleId: module, mediaTitle: title, episodeNumber: 10))
+        }
     }
 
     @MainActor func testCompletedEpisodeKeepsItsPositionWhenNextCardIsQueued() throws {
@@ -112,9 +210,12 @@ final class ContinueWatchingSeasonMatchTests: XCTestCase {
     func testDownloadedEpisodeWithSourceMetadataKeepsLocalResume() throws {
         let item = makeItem(episodeNumber: 5, episodeHref: "https://aniworld.to/anime/stream/show/staffel-1/episode-5")
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(item)) as? [String: Any])
-        json["streamUrl"] = "file:///private/var/mobile/downloads/episode.mp4"
-        let downloaded = try JSONDecoder().decode(ContinueWatchingItem.self, from: JSONSerialization.data(withJSONObject: json))
-        XCTAssertFalse(downloaded.usesSourceResume)
+        for url in ["file:///private/var/mobile/downloads/episode.mp4",
+                    "http://127.0.0.1:1234/master.m3u8", "http://localhost:1234/master.m3u8"] {
+            json["streamUrl"] = url
+            let downloaded = try JSONDecoder().decode(ContinueWatchingItem.self, from: JSONSerialization.data(withJSONObject: json))
+            XCTAssertFalse(downloaded.usesSourceResume)
+        }
     }
 
     func testLegacySavedPositionsDecodeWithoutLanguageMetadata() throws {
@@ -137,12 +238,13 @@ final class ContinueWatchingSeasonMatchTests: XCTestCase {
     }
 
     /// Builds an item carrying only the fields the matcher inspects; the rest are inert.
-    private func makeItem(episodeNumber: Int, episodeHref: String?) -> ContinueWatchingItem {
+    private func makeItem(episodeNumber: Int, episodeHref: String?, module: String = "mod",
+                          title: String = "Show") -> ContinueWatchingItem {
         ContinueWatchingItem(
-            id: UUID(), mediaTitle: "Show", episodeNumber: episodeNumber,
+            id: UUID(), mediaTitle: title, episodeNumber: episodeNumber,
             episodeTitle: nil, imageUrl: "", streamUrl: "https://x/s\(episodeNumber)",
             headers: nil, subtitle: nil, streamTitle: nil,
-            aniListID: nil, malID: nil, moduleId: "mod", detailHref: nil,
+            aniListID: nil, malID: nil, moduleId: module, detailHref: nil,
             episodeHref: episodeHref,
             watchedSeconds: 100, totalSeconds: 1000, totalEpisodes: nil,
             availableEpisodes: nil, isAiring: nil, lastWatchedAt: .now, thumbnailUrl: nil

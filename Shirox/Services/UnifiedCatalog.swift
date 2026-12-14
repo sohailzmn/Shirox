@@ -48,25 +48,29 @@ final class SourceCatalog: ObservableObject {
     private var failures: [CatalogKind: String] = [:]
     func load() async {
         guard !loading else { return }
+        loading = true
+        defer { loading = false }
         await ModuleManager.shared.ensureUnifiedGermanSource()
         guard let bundled = BundledUnifiedSource.module else { return }
         let module = SourceModuleRevision.effective(ModuleManager.shared.modules.first { $0.id == bundled.id } ?? bundled)
         if loadedSourceVersion == module.version, let loadedAt, Date().timeIntervalSince(loadedAt) < 300 { return }
-        loading = true
-        defer { loading = false }
+        enrichmentTask?.cancel()
         errors = []; failures = [:]
-        async let anime = fetchTitles(kind: .anime, module: module)
-        async let series = fetchTitles(kind: .series, module: module)
-        let animeTitles = await anime
-        publish(animeTitles, kind: .anime)
-        let seriesTitles = await series
-        publish(seriesTitles, kind: .series)
-        rows.sort { $0.id < $1.id }
+        async let anime: Void = refresh(.anime, module: module)
+        async let series: Void = refresh(.series, module: module)
+        _ = await (anime, series)
+        guard !Task.isCancelled else { return }
         loadedAt = errors.isEmpty ? Date() : nil
         loadedSourceVersion = module.version
-        enrichmentTask?.cancel()
-        let featured = rows.sorted { $0.id > $1.id }.flatMap { Array($0.titles.prefix(8)) }
+        let featured = (0..<8).flatMap { index in
+            rows.compactMap { row in row.titles.indices.contains(index) ? row.titles[index] : nil }
+        }
         enrichmentTask = Task { await enrich(featured, module: module) }
+    }
+    private func refresh(_ kind: CatalogKind, module: ModuleDefinition) async {
+        let titles = await fetchTitles(kind: kind, module: module)
+        guard !Task.isCancelled else { return }
+        publish(titles, kind: kind)
     }
     private func fetchTitles(kind: CatalogKind, module: ModuleDefinition) async -> [CatalogTitle] {
         do {
@@ -88,7 +92,8 @@ final class SourceCatalog: ObservableObject {
     }
     private func enrich(_ titles: [CatalogTitle], module: ModuleDefinition) async {
         for title in titles {
-            guard !Task.isCancelled, let href = title.sourceHref else { return }
+            guard !Task.isCancelled else { return }
+            guard let href = title.sourceHref else { continue }
             let details = try? await PlaybackDeadline.run(seconds: 6) {
                 let runner = ModuleJSRunner(); runner.allowsVerificationPrompt = false
                 try await runner.load(module: module)
@@ -108,14 +113,26 @@ final class SourceCatalog: ObservableObject {
         }
     }
 
-    private func publish(_ titles: [CatalogTitle], kind: CatalogKind) {
+    func publish(_ titles: [CatalogTitle], kind: CatalogKind) {
         let rowID = "source-" + kind.rawValue
-        rows.removeAll { $0.id == rowID }
+        let previous = rows.first { $0.id == rowID }
         if titles.isEmpty {
-            errors.append(failures[kind] ?? (kind == .anime ? "AniWorld liefert derzeit keine Titel." : "SerienStream liefert derzeit keine Titel."))
-        } else {
-            rows.append(CatalogRow(id: rowID, name: kind == .anime ? "Auf AniWorld" : "Serien · SerienStream und South Park", titles: titles))
+            let message = failures[kind] ?? (kind == .anime ? "AniWorld liefert derzeit keine Titel." : "SerienStream liefert derzeit keine Titel.")
+            errors.append(previous == nil ? message : "\(message) Die letzte Liste bleibt sichtbar.")
+            return
         }
+        let existing = Dictionary((previous?.titles ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var seen = Set<String>()
+        let updated = titles.filter { seen.insert($0.id).inserted }.map { title in
+            guard let old = existing[title.id] else { return title }
+            var value = title
+            if value.poster?.isEmpty != false { value.poster = old.poster }
+            if value.backdrop?.isEmpty != false { value.backdrop = old.backdrop }
+            if value.synopsis?.isEmpty != false { value.synopsis = old.synopsis }
+            return value
+        }
+        let row = CatalogRow(id: rowID, name: kind == .anime ? "Auf AniWorld" : "Serien · SerienStream und South Park", titles: updated)
+        rows = (rows.filter { $0.id != rowID } + [row]).sorted { $0.id < $1.id }
     }
 
 }

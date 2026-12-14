@@ -193,6 +193,8 @@ struct PlayerView: View {
 
     // Subtitles
     @State private var subtitleCues: [SubtitleCue] = []
+    @State private var subtitleTask: Task<Void, Never>?
+    @State private var backfillTask: Task<Void, Never>?
     @State private var selectedSubtitleTrack: SubtitleTrack? = nil
     @State private var subtitleTracks: [SubtitleTrack]? = nil
     @ObservedObject var subtitleSettings = SubtitleSettingsManager.shared
@@ -340,7 +342,7 @@ struct PlayerView: View {
                         if showNextEpisodePrompt {
                             Button {
                                 guard !isLoadingNextEpisode else { return }
-                                Task { @MainActor in await loadAndAdvance(userInitiated: true) }
+                                autoAdvanceTask = Task { @MainActor in await loadAndAdvance(userInitiated: true) }
                             } label: {
                                 HStack(spacing: 10) {
                                     if let thumbnail = upcomingEpisodeThumbnail, !showControls {
@@ -371,7 +373,7 @@ struct PlayerView: View {
                                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 13))
                             }
                             .buttonStyle(.plain)
-                            .disabled(isLoadingNextEpisode)
+                            .disabled(isLoadingNextEpisode || isRefetchingStream)
                             if nextEpisodeUnavailable {
                                 Text("Keine nächste Folge verfügbar.")
                                     .font(.caption)
@@ -409,39 +411,7 @@ struct PlayerView: View {
             setupPlayer()
             loadSubtitles()
             loadTVDBTitle()
-            let needsStreamRefresh = availableStreams.count == 1
-            let needsTrackRefresh = subtitleTracks == nil
-            Logger.shared.log("[Subtitles] onAppear: subtitleTracks=\(subtitleTracks?.count ?? -1) currentStream.allSubtitles=\(currentStream.allSubtitles?.count ?? -1) currentStream.subtitle=\(currentStream.subtitle ?? "nil") needsTrackRefresh=\(needsTrackRefresh) onStreamExpired=\(onStreamExpired != nil)", type: "Debug")
-            if (needsStreamRefresh || needsTrackRefresh), let loader = onStreamExpired {
-                Task {
-                    // Defer this proactive backfill until the first frame is ready. The loader runs
-                    // extractStreamUrl on the @MainActor, and firing it during onAppear starves the
-                    // player's initial item setup + resume seek (also main-actor), stranding playback
-                    // behind a several-second JS extraction even when the stored URL is perfectly
-                    // valid — the "long spinner on a fresh Continue Watching resume" symptom. A
-                    // genuinely dead URL is recovered separately by the .failed KVO path, so deferring
-                    // here only delays metadata backfill (quality list / subtitle tracks), not playback.
-                    await waitForVideoReady()
-                    do {
-                        let streams = try await loader(currentContext?.episodeNumber ?? 1, currentContext?.episodeHref)
-                        Logger.shared.log("[Subtitles] onAppear loader returned \(streams.count) streams; allSubtitles counts: \(streams.map { $0.allSubtitles?.count ?? -1 })", type: "Debug")
-                        guard !streams.isEmpty else { return }
-                        await MainActor.run {
-                            if needsStreamRefresh { availableStreams = streams }
-                            if needsTrackRefresh,
-                               let tracks = streams.compactMap({ $0.allSubtitles }).first(where: { !$0.isEmpty }) {
-                                Logger.shared.log("[Subtitles] onAppear populating subtitleTracks with \(tracks.count) tracks", type: "Debug")
-                                subtitleTracks = tracks
-                                loadSubtitles()
-                            } else if needsTrackRefresh {
-                                Logger.shared.log("[Subtitles] onAppear loader returned streams but none had allSubtitles", type: "Debug")
-                            }
-                        }
-                    } catch {
-                        Logger.shared.log("[Subtitles] onAppear loader failed: \(error)", type: "Error")
-                    }
-                }
-            }
+            backfillMissingTracksIfNeeded()
         }
         .onDisappear {
             Logger.shared.log("[Rating] PlayerView.onDisappear: completionBox.context=\(completionBox.context != nil ? "set" : "nil")", type: "Debug")
@@ -455,6 +425,8 @@ struct PlayerView: View {
             autoAdvanceTask?.cancel()
             autoAdvanceTask = nil
             prefetchTask?.cancel()
+            subtitleTask?.cancel()
+            backfillTask?.cancel()
             skipFetchTask?.cancel()
             firstFrameWatchdog?.cancel()
             startupBitrateTask?.cancel()
@@ -544,7 +516,7 @@ struct PlayerView: View {
             if let p = player { updateNowPlaying(player: p) }
         }
         .onChangeOf(castManager.currentPosition) { pos in
-            if castManager.isConnected && !isScrubbing {
+            if castManager.isConnected && !isScrubbing && pos.isFinite && pos >= 0 {
                 currentTime = pos
                 saveProgressIfDue()
                 // The periodic time observer that normally refreshes Now Playing is driven by
@@ -1339,9 +1311,18 @@ struct PlayerView: View {
     /// hard crash or swipe-away loses at most ~10s. Works for both local and cast,
     /// since `currentTime` mirrors the active source's position.
     private func saveProgressIfDue() {
-        guard duration > 0, abs(currentTime - lastSavedSeconds) >= 10 else { return }
-        lastSavedSeconds = currentTime
-        saveProgress()
+        saveProgress(periodic: true)
+    }
+
+    private var resumeTarget: Double? {
+        if castManager.isConnected { return nil }
+        if let pendingResumeTarget { return pendingResumeTarget }
+        if !didSeekToResume, let start = currentContext?.resumeFrom, start.isFinite, start > 0 { return start }
+        return nil
+    }
+
+    private var recoveryPosition: Double {
+        PlaybackRouting.recoveryPosition(position: currentTime, lastSaved: lastSavedSeconds, pendingResume: resumeTarget)
     }
 
     /// Push an immediate progress sync when playback genuinely flips between playing and
@@ -1356,26 +1337,18 @@ struct PlayerView: View {
         saveProgress()
     }
 
-    private func saveProgress() {
-        guard let context = currentContext, duration > 0 else { return }
-        // A dead item reports position 0 while `duration` is still the stale real value, so a
-        // save triggered on the way out of a failure (or by the swap that follows one) wrote
-        // watchedSeconds: 0 over a genuinely watched episode — the "came back and ep 207 shows
-        // no progress" report. Someone scrubbing to the very start is rare and loses nothing;
-        // silently discarding an hour of progress is not recoverable from inside the app.
-        if PlaybackRouting.shouldDiscardPositionWrite(position: currentTime, lastSaved: lastSavedSeconds) {
-            Logger.shared.log(
-                "[Player] Refusing to save position 0 over \(lastSavedSeconds)s — player clock collapsed",
-                type: "Player")
-            return
-        }
+    private func saveProgress(periodic: Bool = false) {
+        guard let context = currentContext,
+              let seconds = PlaybackRouting.checkpoint(position: currentTime, duration: duration,
+                  lastSaved: lastSavedSeconds, pendingResume: resumeTarget, periodic: periodic) else { return }
+        lastSavedSeconds = seconds
         // Derive the id from the live stream URL so progress follows a "Next Up" swap to the new
         // episode; fall back to the launch context for the first episode.
         if let jellyfinItemId = JellyfinPlaybackCoordinator.itemId(forStreamURL: currentStream.url)
             ?? context.jellyfinItemId {
             // Jellyfin is the source of truth for resume — report up, never write to local CW.
             JellyfinService.shared.reportProgress(itemId: jellyfinItemId,
-                                                  positionSeconds: currentTime, isPaused: !isPlaying)
+                                                  positionSeconds: seconds, isPaused: !isPlaying)
             return
         }
         let urlString = currentStream.url.absoluteString
@@ -1414,7 +1387,7 @@ struct PlayerView: View {
             moduleId: context.moduleId,
             detailHref: context.detailHref,
             episodeHref: context.episodeHref,
-            watchedSeconds: currentTime,
+            watchedSeconds: seconds,
             totalSeconds: duration,
             totalEpisodes: context.totalEpisodes,
             availableEpisodes: context.availableEpisodes,
@@ -1525,7 +1498,7 @@ struct PlayerView: View {
         Task { @MainActor in
             defer { isSwappingAirPlayRoute = false }
 
-            let resumeAt = currentTime
+            let resumeAt = recoveryPosition
             if needsProxy {
                 await CastProxyServer.shared.startAndWait(headers: currentStream.headers, reason: "airplay")
                 guard let proxied = CastProxyServer.shared.proxyURL(for: currentStream.url) else {
@@ -1700,7 +1673,13 @@ struct PlayerView: View {
             if let malID, malID > 0 {
                 let fast = await SkipTimestampsService.shared.fetchFastSegments(
                     malID: malID, episode: firstLookupEpisode, playbackDuration: actualDuration,
-                    refreshIncomplete: retryIncomplete)
+                    refreshIncomplete: retryIncomplete, onOpening: { partial in
+                        guard !Task.isCancelled, player?.currentItem === item,
+                              currentContext?.episodeNumber == ep, currentStream.url == streamURL,
+                              skipSegments == nil else { return }
+                        skipSegments = partial
+                        activeSkipSegment = PlayerChapterTiming.activeSegment(at: currentTime, segments: partial)
+                    })
                 guard !Task.isCancelled, player?.currentItem === item,
                       currentContext?.episodeNumber == ep, currentStream.url == streamURL else { return }
                 if let fast {
@@ -1800,6 +1779,8 @@ struct PlayerView: View {
         }
         guard let player, duration > 0 else { return }
         let newTime = min(max(currentTime + seconds, 0), duration)
+        pendingResumeTarget = nil
+        didSeekToResume = true
         currentTime = newTime
         isScrubbing = true
         player.seek(to: CMTime(seconds: newTime, preferredTimescale: 600))
@@ -1816,6 +1797,8 @@ struct PlayerView: View {
             return
         }
         isScrubbing = true
+        pendingResumeTarget = nil
+        didSeekToResume = true
         currentTime = time
         player?.seek(to: CMTime(seconds: time, preferredTimescale: 600))
         Task { @MainActor in
@@ -1842,6 +1825,8 @@ struct PlayerView: View {
     }
 
     private func beginScrubbing() {
+        pendingResumeTarget = nil
+        didSeekToResume = true
         player?.automaticallyWaitsToMinimizeStalling = false
     }
 
@@ -1928,7 +1913,32 @@ struct PlayerView: View {
         }
     }
 
+    /// The first ready notification can precede duration. The periodic observer
+    /// retries this idempotent check once the runtime is known, even after a slow
+    /// stream replacement. No delayed seek may target a subsequent episode.
+    private func seekToResumeIfReady(_ item: AVPlayerItem) {
+        guard !didSeekToResume, !castManager.isConnected, let player, player.currentItem === item,
+              item.status == .readyToPlay, item.duration.seconds.isFinite, item.duration.seconds > 0,
+              let start = resumeTarget, start > 0 else { return }
+        let target = min(start, item.duration.seconds)
+        didSeekToResume = true
+        pendingResumeTarget = target
+        lastSavedSeconds = target
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600)) { finished in
+            DispatchQueue.main.async {
+                guard finished, player.currentItem === item, self.player === player,
+                      pendingResumeTarget == target, !castManager.isConnected else { return }
+                let actual = item.currentTime().seconds
+                guard actual.isFinite, actual >= 0,
+                      !PlaybackRouting.shouldDiscardPositionWrite(position: actual, lastSaved: target) else { return }
+                currentTime = actual
+                pendingResumeTarget = nil
+            }
+        }
+    }
+
     private func setupPlayer() {
+        pendingResumeTarget = nil
         if let obs = timeObserver { player?.removeTimeObserver(obs); timeObserver = nil }
         rateObserver?.invalidate(); rateObserver = nil
         audioGroup = nil
@@ -1980,6 +1990,7 @@ struct PlayerView: View {
         Task {
             guard let group = try? await asset.loadMediaSelectionGroup(for: .audible) else { return }
             await MainActor.run {
+                guard player?.currentItem === item else { return }
                 audioGroup = group
                 applyRememberedAudio(to: item, group: group, subtitle: currentStream.subtitle != nil)
             }
@@ -1994,7 +2005,6 @@ struct PlayerView: View {
         p.usesExternalPlaybackWhileExternalScreenIsActive = true
         #endif
         p.rate = Float(playbackSpeed)
-        p.play() // Ensure player starts
         isPlaying = true
         player = p
         if item.preferredPeakBitRate == 2_000_000 {
@@ -2029,6 +2039,7 @@ struct PlayerView: View {
 
         rateObserver = p.observe(\.timeControlStatus, options: [.new]) { player, _ in
             DispatchQueue.main.async {
+                guard self.player === player, !castManager.isConnected else { return }
                 let status = player.timeControlStatus
                 isPlaying = status != .paused
                 isBuffering = status == .waitingToPlayAtSpecifiedRate
@@ -2070,7 +2081,8 @@ struct PlayerView: View {
 
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         timeObserver = p.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak p] time in
-            guard !isScrubbing else { return }
+            guard p != nil, p === player, !castManager.isConnected, !isScrubbing,
+                  time.seconds.isFinite, time.seconds >= 0 else { return }
             currentTime = time.seconds
             if let d = p?.currentItem?.duration, d.isNumeric { duration = d.seconds }
             if let item = p?.currentItem, rejectTruncatedEpisodeIfNeeded(item) { return }
@@ -2094,7 +2106,7 @@ struct PlayerView: View {
                         progress: progress,
                         threshold: watchedPercentage / 100.0,
                         hasLoader: onWatchNext != nil,
-                        alreadyStarted: didPrefetchNext,
+                        alreadyStarted: didPrefetchNext || isLoadingNextEpisode,
                         remainingSeconds: duration - currentTime,
                         creditsStart: skipSegments?.autoNextCredits == true
                             ? skipSegments?.credits?.startMs.map { $0 / 1_000 } : nil,
@@ -2103,29 +2115,13 @@ struct PlayerView: View {
                     startPrefetchNext()
                 }
             }
-            if let resumeFrom = currentContext?.resumeFrom, !didSeekToResume, duration > 0 {
-                didSeekToResume = true
-                pendingResumeTarget = resumeFrom
-                // Seed the last-saved marker with where we're resuming to. It otherwise stays
-                // at 0 until ten seconds of playback have elapsed, and a stream that dies
-                // inside that window would slip past the collapsed-clock guard in
-                // `saveProgress()` and write 0 over the position we just resumed from.
-                lastSavedSeconds = resumeFrom
-                Logger.shared.log("[Player] Resuming from \(resumeFrom)s", type: "Debug")
-                // Efficient (tolerant) seek: snaps to a nearby keyframe instead of forcing an
-                // exact frame. A zero-tolerance seek to a deep position on an HLS stream has to
-                // decode forward from the segment keyframe and frequently wedges in
-                // .waitingToPlayAtSpecifiedRate — the "won't stop buffering on resume" symptom.
-                p?.seek(to: CMTime(seconds: resumeFrom, preferredTimescale: 600)) { _ in
-                    // A completed resume seek is not a rendered frame.
-                    // AVPlayerLayer.isReadyForDisplay ends the loading UI.
-                }
-            }
+            if let item = p?.currentItem { seekToResumeIfReady(item) }
             // Resume landed — stop steering nudges toward the (now reached) resume target.
             if let target = pendingResumeTarget, currentTime >= target - 3 {
                 pendingResumeTarget = nil
             }
             requestSkipMetadataIfNeeded()
+            guard pendingResumeTarget == nil else { return }
             requestUpcomingPreviewIfNeeded()
             if let segments = skipSegments {
                 let newActive = PlayerChapterTiming.activeSegment(
@@ -2194,75 +2190,68 @@ struct PlayerView: View {
     }
 
     private func loadTVDBTitle() {
-        guard let ep = currentContext?.episodeNumber else { return }
-        let aniListID = currentContext?.aniListID
-        let malID = currentContext?.malID
-        if let aniListID {
-            tvdbEpisodeTitle = TVDBMappingService.shared.getCachedEpisode(for: aniListID, episodeNumber: ep)?.title
+        guard let ctx = currentContext else { return }
+        let ep = ctx.episodeNumber
+        if let id = ctx.aniListID {
+            tvdbEpisodeTitle = TVDBMappingService.shared.getCachedEpisode(for: id, episodeNumber: ep)?.title
         }
-        guard tvdbEpisodeTitle == nil else { return }
-        guard aniListID != nil || malID != nil else { return }
-        Task {
-            if let aniListID {
-                // Try Anira per-episode first for accurate title
-                let aniraEp = await TVDBMappingService.shared.fetchAniraEpisode(id: aniListID, episodeNumber: ep)
-                if let title = aniraEp?.title, !title.isEmpty {
-                    await MainActor.run { tvdbEpisodeTitle = title }
-                    return
-                }
-                // Fall back to TVDB / bulk episode list
-                let eps = await TVDBMappingService.shared.getEpisodes(for: aniListID)
-                await MainActor.run {
-                    tvdbEpisodeTitle = eps.first(where: { $0.episode == ep })?.title
-                }
-            } else if let malID {
-                let eps = await TVDBMappingService.shared.getEpisodes(for: malID, provider: .mal)
-                await MainActor.run {
-                    tvdbEpisodeTitle = eps.first(where: { $0.episode == ep })?.title
-                }
+        guard tvdbEpisodeTitle == nil, let id = ctx.aniListID ?? ctx.malID else { return }
+        Task { @MainActor in
+            let provider: ProviderType = ctx.aniListID == nil ? .mal : .anilist
+            let info = await TVDBMappingService.shared.getEpisode(for: id, episodeNumber: ep, provider: provider)
+            guard currentContext?.episodeNumber == ep, currentContext?.episodeHref == ctx.episodeHref,
+                  currentContext?.aniListID == ctx.aniListID, currentContext?.malID == ctx.malID else { return }
+            tvdbEpisodeTitle = info?.title
+        }
+    }
+
+    /// Missing optional subtitles are normal on a dub or a hard-subbed stream.
+    /// Don't repeat a complete episode lookup after the first frame in that case.
+    private func backfillMissingTracksIfNeeded() {
+        backfillTask?.cancel()
+        let stream = currentStream
+        guard !isLocalPlayback, let loader = onStreamExpired,
+              PlaybackLanguagePolicy.needsBackfill(stream, availableCount: availableStreams.count) else { return }
+        let number = currentContext?.episodeNumber ?? 1
+        let href = currentContext?.episodeHref
+        let needsStreams = availableStreams.count == 1
+        backfillTask = Task { @MainActor in
+            await waitForVideoReady()
+            guard !Task.isCancelled, videoReady, currentStream.id == stream.id else { return }
+            guard let streams = try? await loader(number, href), !streams.isEmpty,
+                  !Task.isCancelled, currentStream.id == stream.id else { return }
+            if needsStreams { availableStreams = streams }
+            if subtitleTracks == nil, selectedSubtitleTrack == nil,
+               let tracks = streams.compactMap({ $0.allSubtitles }).first(where: { !$0.isEmpty }) {
+                subtitleTracks = tracks
+                loadSubtitles()
             }
         }
     }
 
     private func loadSubtitles() {
-        if currentStream.subtitleLanguage != nil, !currentStream.isHardsub {
+        subtitleTask?.cancel()
+        subtitleCues = []
+        let stream = currentStream
+        if stream.subtitleLanguage != nil, !stream.isHardsub {
             subtitleSettings.enabled = true
         }
-        if let track = selectedSubtitleTrack {
-            Task {
-                do {
-                    subtitleCues = try await VTTSubtitlesLoader.load(from: track.url.absoluteString, headers: track.headers)
-                } catch {
-                    Logger.shared.log("[Subtitles] Failed to load track '\(track.title)': \(error)", type: "Error")
-                }
-            }
+        if selectedSubtitleTrack == nil,
+           let track = PlaybackLanguagePolicy.defaultTrack(stream: stream, tracks: subtitleTracks ?? []) {
+            // The onChange handler performs the single download after selection.
+            selectedSubtitleTrack = track
             return
         }
-        if let urlString = currentStream.subtitle, !urlString.isEmpty {
-            // If this URL matches a known track, restore the selection so the menu
-            // shows the correct active state and saveProgress preserves it on dismiss.
-            if let matched = subtitleTracks?.first(where: { $0.url.absoluteString == urlString }) {
-                selectedSubtitleTrack = matched
-                return
-            }
-            Task {
-                do {
-                    subtitleCues = try await VTTSubtitlesLoader.load(from: urlString, headers: currentStream.subtitleHeaders)
-                } catch {
-                    Logger.shared.log("[Subtitles] Failed to load default: \(error)", type: "Error")
-                }
-            }
-            return
-        }
-        // No subtitle field — auto-load first allSubtitles track and remember it so saveProgress picks it up
-        if let first = subtitleTracks?.first {
-            selectedSubtitleTrack = first
-            Task {
-                do {
-                    subtitleCues = try await VTTSubtitlesLoader.load(from: first.url.absoluteString, headers: first.headers)
-                } catch {
-                    Logger.shared.log("[Subtitles] Failed to load first track: \(error)", type: "Error")
-                }
+        let track = selectedSubtitleTrack
+        guard let url = track?.url.absoluteString ?? stream.subtitle, !url.isEmpty else { return }
+        let headers = track?.headers ?? stream.subtitleHeaders
+        subtitleTask = Task { @MainActor in
+            do {
+                let cues = try await VTTSubtitlesLoader.load(from: url, headers: headers)
+                guard !Task.isCancelled, currentStream.id == stream.id, selectedSubtitleTrack == track else { return }
+                subtitleCues = cues
+            } catch {
+                if !Task.isCancelled { Logger.shared.log("[Subtitles] Track unavailable", type: "Error") }
             }
         }
     }
@@ -2375,6 +2364,7 @@ struct PlayerView: View {
                 switch status {
                 case .readyToPlay:
                     if rejectTruncatedEpisodeIfNeeded(observedItem) { return }
+                    seekToResumeIfReady(observedItem)
                     PlaybackPerformance.shared.playerReady()
                     Logger.shared.log("[Player] Item status: readyToPlay", type: "Debug")
                     // With a resume position the overlay stays up until the seek lands, so the
@@ -2491,7 +2481,7 @@ struct PlayerView: View {
                episodeNumber: ctx.episodeNumber,
                aniListID: ctx.aniListID,
                moduleId: ctx.moduleId,
-               streamTitle: ctx.streamTitle),
+               streamTitle: ctx.streamTitle, episodeHref: ctx.episodeHref),
            let stream = await DownloadManager.shared.getStream(for: download) {
             return stream
         }
@@ -2501,32 +2491,13 @@ struct PlayerView: View {
         return currentStream
     }
 
+    /// Replacing the host must leave the episode cursor and its prefetch intact.
+    /// A successful prefetch already advanced the loader to the next episode.
     private func refetchStream() async {
-        // Downloaded playback is served from a local file / the localhost HLS proxy, not a CDN.
-        // Re-extracting an online stream (onStreamExpired) would swap the user's offline copy for
-        // a network stream — and fail outright with no connection. Recover by re-resolving the
-        // local copy and restarting the proxy instead.
-        if isLocalPlayback {
-            isRefetchingStream = true
-            let stream = await resolveLocalStream()
-            isRefetchingStream = false
-            guard let stream else {
-                Logger.shared.log("[StreamExpiry] Could not re-resolve local stream", type: "Error")
-                surfaceUnrecoverablePlayback()
-                return
-            }
-            swapStream(stream, episodeNumber: currentContext?.episodeNumber ?? 1, episodeHref: currentContext?.episodeHref)
-            return
-        }
+        let original = currentStream.id
         failedStreamURLs.insert(currentStream.url)
-        // A multi-hoster module already returned verified mirrors. Switch to a
-        // different known host immediately instead of making another slow
-        // website/Cloudflare request and potentially resolving the dead host again.
-        // recoverByRefetch() preserves the playback position and pause state.
         if let mirror = preferredRecoveryStream(from: availableStreams) {
-            Logger.shared.log("[StreamRecovery] Switching to cached mirror: \(mirror.title)", type: "Player")
-            swapStream(mirror, episodeNumber: currentContext?.episodeNumber ?? 1,
-                       allStreams: availableStreams, episodeHref: currentContext?.episodeHref)
+            switchQuality(mirror)
             return
         }
         guard let loader = onStreamExpired else {
@@ -2534,50 +2505,28 @@ struct PlayerView: View {
             return
         }
         isRefetchingStream = true
+        defer { isRefetchingStream = false }
         do {
-            // Refetch the episode currently on screen, not the one the player launched with —
-            // after an auto-advance currentContext points at the new episode.
             let streams = try await loader(currentContext?.episodeNumber ?? 1, currentContext?.episodeHref)
-            isRefetchingStream = false
-            // Nothing to swap in. This is now the main recovery path for a failed item, so
-            // bailing quietly leaves the user on a black frame with no explanation and no way
-            // to retry — surface the retry UI instead.
-            guard !streams.isEmpty else {
-                Logger.shared.log("[StreamExpiry] Refetch returned no streams", type: "Error")
-                surfaceUnrecoverablePlayback()
-                return
-            }
-            // After a dead CDN, don't immediately retry the same hoster if another
-            // playable host was provided. Keep subtitle/audio mode when possible.
+            guard !Task.isCancelled, currentStream.id == original else { return }
             guard let match = preferredRecoveryStream(from: streams) else {
                 surfaceUnrecoverablePlayback()
                 return
             }
-            swapStream(match, episodeNumber: currentContext?.episodeNumber ?? 1,
-                       allStreams: streams, episodeHref: currentContext?.episodeHref)
+            availableStreams = streams
+            switchQuality(match)
         } catch {
+            guard !Task.isCancelled, currentStream.id == original else { return }
             Logger.shared.log("[StreamExpiry] Refetch failed: \(error.localizedDescription)", type: "Error")
-            isRefetchingStream = false
             surfaceUnrecoverablePlayback()
         }
     }
 
-    /// Select a different host first, then a fresh URL from the current host.
-    /// Avoid switching subtitle mode while recovering German dubbed playback.
     private func preferredRecoveryStream(from candidates: [StreamResult]) -> StreamResult? {
         let remaining = candidates.filter {
             !failedStreamURLs.contains($0.url) && $0.url != currentStream.url
         }
-        // Exhaustion is an error, not permission to oscillate between
-        // two previously failed 720p/480p stream URLs.
-        guard !remaining.isEmpty else { return nil }
-        let unused = remaining
-        let sameMode = unused.filter { ($0.subtitle != nil) == (currentStream.subtitle != nil) }
-        let pool = sameMode.isEmpty ? unused : sameMode
-        // Do not repeatedly oscillate between the same two dead URLs.
-        return pool.first(where: { $0.url.host != currentStream.url.host })
-            ?? pool.first(where: { $0.url != currentStream.url })
-            ?? pool.first
+        return PlaybackLanguagePolicy.preferredStream(in: remaining, current: currentStream, recovering: true)
     }
 
     /// Temporarily lower HLS bandwidth on the first persistent stall.
@@ -2734,32 +2683,7 @@ struct PlayerView: View {
         automaticRefetchAttempts += 1
         isRecoveringStall = true
         defer { isRecoveringStall = false }
-        let resumeAt = currentTime
-        failedStreamURLs.insert(currentStream.url)
-        // swapStream unconditionally force-plays (rate up, isPlaying = true), so capture the
-        // user's intent now — a recovery triggered while paused must stay paused, not start
-        // playing on its own when the user returns to the app.
-        let wasPlaying = isPlaying
-        Logger.shared.log("[StallRecovery] Refetching stream, will resume at \(resumeAt)s", type: "Player")
-        await refetchStream() // swaps in a fresh item, resets currentTime to 0
-        // Wait for the fresh item to become ready, then restore position.
-        for _ in 0..<40 {
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            if Task.isCancelled { return }
-            if let item = player?.currentItem, item.status == .readyToPlay {
-                await player?.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-                if wasPlaying {
-                    player?.playImmediately(atRate: Float(playbackSpeed))
-                } else {
-                    player?.pause()
-                    isPlaying = false
-                }
-                currentTime = resumeAt
-                Logger.shared.log("[StallRecovery] Resumed at \(resumeAt)s after refetch", type: "Player")
-                return
-            }
-        }
-        Logger.shared.log("[StallRecovery] Refetched item never became ready", type: "Error")
+        await refetchStream()
     }
 
     /// Central recovery dispatcher for every "playback wedged" trigger (foreground return, stall
@@ -2777,6 +2701,7 @@ struct PlayerView: View {
     /// place, so recovery no longer has to guess which subsystem died.
     @MainActor
     private func recoverPlayback() async {
+        guard !isLoadingNextEpisode else { return }
         if isLocalPlayback {
             await rebuildLocalPlayback()
         } else {
@@ -2796,7 +2721,7 @@ struct PlayerView: View {
         isRecoveringStall = true
         defer { isRecoveringStall = false }
 
-        let resumeAt = currentTime
+        let resumeAt = recoveryPosition
         let wasPlaying = isPlaying
         Logger.shared.log("[Recovery] Clean rebuild of local playback, resuming at \(resumeAt)s", type: "Player")
 
@@ -2856,6 +2781,7 @@ struct PlayerView: View {
         prefetchTask = Task { @MainActor in
             let result = try? await loader(epNum)
             if let result { Logger.shared.log("[PlayerView] Prefetched \(result.streams.count) streams for episode \(result.episodeNumber)", type: "Debug") }
+            guard !Task.isCancelled else { return nil }
             prefetchedResult = result
             return result
         }
@@ -2864,7 +2790,10 @@ struct PlayerView: View {
     private func loadAndAdvance(userInitiated: Bool = false) async {
         Logger.shared.log("[PlayerView] loadAndAdvance() called", type: "Debug")
 
-        guard !isLoadingNextEpisode, let epNum = currentContext?.episodeNumber else { return }
+        guard !Task.isCancelled, !isLoadingNextEpisode, !isRefetchingStream,
+              let epNum = currentContext?.episodeNumber else { return }
+        isLoadingNextEpisode = true
+        defer { isLoadingNextEpisode = false }
         if userInitiated { nextEpisodeUnavailable = false }
 
         if onWatchNext != nil {
@@ -2878,15 +2807,12 @@ struct PlayerView: View {
             //    loader call; the loader's season-aware cursor is stateful and one is already
             //    committed to this transition.
             if let task = prefetchTask {
-                isLoadingNextEpisode = true
                 let result = await task.value
-                guard !Task.isCancelled else { isLoadingNextEpisode = false; return }
+                guard !Task.isCancelled else { return }
                 if let result, !result.streams.isEmpty {
-                    isLoadingNextEpisode = false
                     await applyWatchNextResult(result)
                     return
                 }
-                isLoadingNextEpisode = false
                 // nil → prefetch failed; fall through to a fresh live call. Safe because the
                 // loaders commit their cursor only on success.
             }
@@ -2894,34 +2820,28 @@ struct PlayerView: View {
             //    threshold), or the prefetch produced nil.
             if let loader = onWatchNext {
                 Logger.shared.log("[PlayerView] Live next-episode load for episode \(epNum)", type: "Debug")
-                isLoadingNextEpisode = true
                 do {
                     let result = try await loader(epNum)
-                    guard !Task.isCancelled else { isLoadingNextEpisode = false; return }
+                    guard !Task.isCancelled else { return }
                     if let result, !result.streams.isEmpty {
-                        isLoadingNextEpisode = false
                         await applyWatchNextResult(result)
                         return
                     }
-                    isLoadingNextEpisode = false
                 } catch {
                     Logger.shared.log("[PlayerView] Error in loadAndAdvance: \(error)", type: "Error")
-                    isLoadingNextEpisode = false
                 }
             }
         }
 
         #if os(iOS)
-        // Offline / loader-unavailable fallback: play a downloaded next episode if one
-        // exists. Best-effort by number (epNum + 1) — we couldn't resolve the real next
-        // href, so on multi-season shows this may match another season's same-numbered copy.
+        // With no online catalogue, require a matching next season-relative route.
         if let ctx = currentContext,
            let download = DownloadManager.shared.completedDownload(
                mediaTitle: ctx.mediaTitle,
                episodeNumber: epNum + 1,
                aniListID: ctx.aniListID,
                moduleId: ctx.moduleId,
-               streamTitle: ctx.streamTitle),
+               streamTitle: ctx.streamTitle, following: ctx.episodeHref),
            let localStream = await DownloadManager.shared.getStream(for: download) {
             guard !Task.isCancelled else { return }
             Logger.shared.log("[PlayerView] Falling back to downloaded next episode \(epNum + 1)", type: "Debug")
@@ -2930,7 +2850,7 @@ struct PlayerView: View {
         }
         #endif
 
-        if onSequelNeeded != nil { await loadSequel() }
+        if onSequelNeeded != nil, !Task.isCancelled { await loadSequel() }
         if userInitiated, !showSequelPicker, !Task.isCancelled { nextEpisodeUnavailable = true }
     }
 
@@ -2943,14 +2863,12 @@ struct PlayerView: View {
         Logger.shared.log("[PlayerView] Got \(result.streams.count) streams for episode \(result.episodeNumber)", type: "Debug")
         #if os(iOS)
         if let ctx = currentContext,
-           let download = DownloadManager.shared.downloadItem(
-                forEpisodeHref: result.episodeHref,
-                aniListID: ctx.aniListID,
-                moduleId: ctx.moduleId,
-                mediaTitle: ctx.mediaTitle,
-                episodeNumber: result.episodeNumber),
-           download.state == .completed,
+           let download = DownloadManager.shared.completedDownload(
+                mediaTitle: ctx.mediaTitle, episodeNumber: result.episodeNumber,
+                aniListID: ctx.aniListID, moduleId: ctx.moduleId,
+                streamTitle: ctx.streamTitle, episodeHref: result.episodeHref),
            let localStream = await DownloadManager.shared.getStream(for: download) {
+            guard !Task.isCancelled else { return }
             Logger.shared.log("[PlayerView] Next episode \(result.episodeNumber) is downloaded — playing local copy", type: "Debug")
             swapStream(localStream, episodeNumber: result.episodeNumber, allStreams: [localStream], episodeHref: result.episodeHref)
             return
@@ -2959,44 +2877,10 @@ struct PlayerView: View {
         pickAndSwapNextStream(result)
     }
 
-    /// Picks the stream that best matches the current selection (sub/dub + title) from a
-    /// resolved next-episode result and swaps to it, or shows the in-player picker when the
-    /// match is ambiguous.
     private func pickAndSwapNextStream(_ result: (streams: [StreamResult], episodeNumber: Int, episodeHref: String?)) {
-        let isSub = currentStream.subtitle != nil
-
-        // Prefer stream with same title as selected stream (e.g., "SUB" -> "SUB", "DUB" -> "DUB")
-        let exactTitleMatch = result.streams.first { $0.title == currentContext?.streamTitle }
-        if let exactMatch = exactTitleMatch {
-            Logger.shared.log("[PlayerView] Found exact stream title match: \(exactMatch.title)", type: "Debug")
-            swapStream(exactMatch, episodeNumber: result.episodeNumber, allStreams: result.streams, episodeHref: result.episodeHref)
-            return
-        }
-
-        // Break down complex expression for compiler
-        let matchingStreams = result.streams.filter { $0.title == currentStream.title && ($0.subtitle != nil) == isSub }
-        let fallbackStreams = result.streams.filter { ($0.subtitle != nil) == isSub }
-        let titleMatchingStreams = result.streams.filter { $0.title == currentStream.title }
-
-        let match = matchingStreams.first
-            ?? fallbackStreams.first
-            ?? titleMatchingStreams.first
-
-        if let match {
-            Logger.shared.log("[PlayerView] Auto-selected stream: \(match.title)", type: "Debug")
-            swapStream(match, episodeNumber: result.episodeNumber, allStreams: result.streams, episodeHref: result.episodeHref)
-        }
-        else if result.streams.count == 1 {
-            Logger.shared.log("[PlayerView] Auto-selected single stream: \(result.streams[0].title)", type: "Debug")
-            swapStream(result.streams[0], episodeNumber: result.episodeNumber, allStreams: result.streams, episodeHref: result.episodeHref)
-        }
-        else if let fallback = result.streams.first {
-            // This is Auto Next, not a manual source-selection flow. Do not
-            // interrupt a series binge with a popup on hoster title mismatch.
-            Logger.shared.log("[PlayerView] Auto Next fallback to \(fallback.title)", type: "Player")
-            swapStream(fallback, episodeNumber: result.episodeNumber,
-                       allStreams: result.streams, episodeHref: result.episodeHref)
-        }
+        guard !Task.isCancelled,
+              let match = PlaybackLanguagePolicy.preferredStream(in: result.streams, current: currentStream) else { return }
+        swapStream(match, episodeNumber: result.episodeNumber, allStreams: result.streams, episodeHref: result.episodeHref)
     }
 
     private func loadSequel() async {
@@ -3004,6 +2888,7 @@ struct PlayerView: View {
         isLoadingNextEpisode = true
         do {
             let result = try await loader()
+            try Task.checkCancellation()
             isLoadingNextEpisode = false
             pendingSequelMediaID = result.mediaID
             sequelResults = result.items
@@ -3036,7 +2921,7 @@ struct PlayerView: View {
                 let streams = try await runner.fetchStreams(episodeUrl: ep1.href).sorted { $0.title < $1.title }
                 isLoadingNextEpisode = false
                 guard !streams.isEmpty else { return }
-                let match = streams.first(where: { $0.title == currentContext?.streamTitle }) ?? streams[0]
+                guard let match = PlaybackLanguagePolicy.preferredStream(in: streams, current: currentStream) else { return }
                 let epNum = Int(ep1.number)
                 swapStream(match, episodeNumber: epNum, allStreams: streams, episodeHref: ep1.href)
                 // swapStream preserves old aniListID — override context with sequel's identity
@@ -3060,6 +2945,8 @@ struct PlayerView: View {
                         workingDetailHref: item.href,
                         thumbnailUrl: nil
                     )
+                    tvdbEpisodeTitle = nil
+                    loadTVDBTitle()
                 }
             } catch {
                 isLoadingNextEpisode = false
@@ -3100,14 +2987,19 @@ struct PlayerView: View {
         skipLookupAttempts = 0
         nextSkipLookupAt = nil
         didAdvanceAfterCredits = false
-        let resumeAt = currentTime
+        let resumeAt = recoveryPosition
+        let wasPlaying = isPlaying
         duration = 0  // Wait for the replacement item's runtime before requesting skip marks.
         // While casting, quality is the receiver's business: rebuilding the local item would
         // leave the TV on the old rendition and (before this) start the new one on the phone.
         // Re-issue the chosen stream to the receiver at the position it had reached.
+        backfillTask?.cancel()
         if castManager.isConnected {
+            subtitleTask?.cancel()
+            selectedSubtitleTrack = nil
+            subtitleCues = []
             currentStream = next
-            subtitleTracks = next.allSubtitles ?? subtitleTracks
+            subtitleTracks = next.allSubtitles
             selectedQualityBandwidth = nil
             castCurrentMedia(startTime: resumeAt)
             scheduleHide()
@@ -3128,8 +3020,13 @@ struct PlayerView: View {
         videoReady = false
         armFirstFrameWatchdog(for: newItem)
         #endif
+        pendingResumeTarget = resumeAt > 0 ? resumeAt : nil
+        didSeekToResume = resumeAt <= 0
+        currentTime = resumeAt
+        audioGroup = nil
         player?.replaceCurrentItem(with: newItem)
-        subtitleTracks = next.allSubtitles ?? subtitleTracks
+        player?.rate = wasPlaying ? Float(playbackSpeed) : 0
+        subtitleTracks = next.allSubtitles
         currentStream = next
         player?.automaticallyWaitsToMinimizeStalling = !isLocalPlayback
         hlsQualities = []
@@ -3154,20 +3051,9 @@ struct PlayerView: View {
         Task {
             guard let group = try? await asset.loadMediaSelectionGroup(for: .audible) else { return }
             await MainActor.run {
+                guard player?.currentItem === newItem else { return }
                 audioGroup = group
                 applyRememberedAudio(to: newItem, group: group, subtitle: next.subtitle != nil)
-            }
-        }
-        // Seek to same position after item is ready
-        Task { @MainActor in
-            for _ in 0..<20 {
-                try? await Task.sleep(nanoseconds: 150_000_000)
-                if let item = player?.currentItem, item.status == .readyToPlay {
-                    await player?.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-                    player?.rate = Float(playbackSpeed)
-                    isPlaying = true
-                    break
-                }
             }
         }
         if let p = player { updateNowPlaying(player: p) }
@@ -3175,7 +3061,8 @@ struct PlayerView: View {
     }
 
     private func swapStream(_ next: StreamResult, episodeNumber: Int, allStreams: [StreamResult] = [], episodeHref: String? = nil) {
-        if currentContext?.episodeNumber != episodeNumber {
+        backfillTask?.cancel()
+        if currentContext?.episodeNumber != episodeNumber || currentContext?.episodeHref != episodeHref {
             failedStreamURLs.removeAll()
             automaticRefetchAttempts = 0
             stallRecoveryAttempts = 0
@@ -3227,6 +3114,10 @@ struct PlayerView: View {
         }
         isPlaying = true
         currentTime = 0
+        pendingResumeTarget = nil
+        lastSavedSeconds = 0
+        lastReportedPaused = nil
+        nextEpisodeUnavailable = false
         duration = 0
         bufferProgress = 0
 
@@ -3237,16 +3128,17 @@ struct PlayerView: View {
         nextEpisodeHref = nil
         // Reset prefetch so the newly-playing episode prefetches its own next.
         didPrefetchNext = false
+        prefetchTask?.cancel()
         prefetchTask = nil
         prefetchedResult = nil
         didSeekToResume = true
-        subtitleTracks = next.allSubtitles ?? subtitleTracks
+        subtitleTracks = next.allSubtitles
         currentStream = next
         // The AVPlayer object is reused across a swap, so this carries over from the previous
         // episode unless re-derived: advancing from a stream into a downloaded episode would
         // otherwise keep network buffering armed on a file already sitting on disk.
         player?.automaticallyWaitsToMinimizeStalling = !isLocalPlayback
-        if !allStreams.isEmpty { availableStreams = allStreams }
+        availableStreams = allStreams.isEmpty ? [next] : allStreams
         stallQualityReduced = false
         if let ctx = currentContext {
             // Don't carry the bumped availableEpisodes into the new episode's context — it makes
@@ -3254,12 +3146,13 @@ struct PlayerView: View {
             // "Up Next N+1" placeholder if auto-next fails or is disabled. Use the pre-bump value
             // (or nil if it was bumped), so isLastEpisode relies on totalEpisodes instead.
             let nextAvailableEpisodes = preSwapAvailableEpisodes.flatMap { $0 < episodeNumber ? nil : $0 }
-            currentContext = PlayerContext(mediaTitle: ctx.mediaTitle, episodeNumber: episodeNumber, episodeTitle: nil, imageUrl: ctx.imageUrl, aniListID: ctx.aniListID, malID: ctx.malID, moduleId: ctx.moduleId, totalEpisodes: ctx.totalEpisodes, availableEpisodes: nextAvailableEpisodes, isAiring: ctx.isAiring, resumeFrom: nil, detailHref: ctx.detailHref, episodeHref: episodeHref, streamTitle: ctx.streamTitle, workingDetailHref: ctx.workingDetailHref, thumbnailUrl: nil)
+            currentContext = PlayerContext(mediaTitle: ctx.mediaTitle, episodeNumber: episodeNumber, episodeTitle: nil, imageUrl: ctx.imageUrl, aniListID: ctx.aniListID, malID: ctx.malID, moduleId: ctx.moduleId, totalEpisodes: ctx.totalEpisodes, availableEpisodes: nextAvailableEpisodes, isAiring: ctx.isAiring, resumeFrom: nil, detailHref: ctx.detailHref, episodeHref: episodeHref, streamTitle: next.title, workingDetailHref: ctx.workingDetailHref, thumbnailUrl: nil)
         }
         audioGroup = nil
         Task {
             guard let group = try? await asset.loadMediaSelectionGroup(for: .audible) else { return }
             await MainActor.run {
+                guard player?.currentItem === newItem else { return }
                 audioGroup = group
                 applyRememberedAudio(to: newItem, group: group, subtitle: next.subtitle != nil)
             }
