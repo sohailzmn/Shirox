@@ -53,7 +53,7 @@ struct ContinueWatchingSection: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Continue Watching")
+                    Text("Weiterschauen")
                         .font(.title2.weight(.heavy))
                         .tracking(0.3)
                     RoundedRectangle(cornerRadius: 2)
@@ -65,10 +65,12 @@ struct ContinueWatchingSection: View {
             .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
                     ForEach(items) { item in
                         itemView(for: item)
                             .frame(width: cardWidth)
+                            .buttonStyle(.plain)
+                            .contextMenu { contextMenuItems(for: item) }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -80,31 +82,36 @@ struct ContinueWatchingSection: View {
 
     @ViewBuilder
     private func itemView(for item: ContinueWatchingItem) -> some View {
-        if item.streamUrl.isEmpty, let aniListID = item.aniListID {
+        let info = ContinueWatchingCardInfo(item)
+        let card = ContinueWatchingCardDisplay(item: item, info: info)
+        if info.isCaughtUp {
+            // A future episode has no stream yet. Open its series without autoplay.
+            Button {
+                if item.aniListID != nil {
+                    navTarget = .anilist(item)
+                } else if item.detailHref != nil, item.moduleId != nil {
+                    navTarget = .detail(item)
+                } else {
+                    #if os(iOS)
+                    ToastManager.shared.show(message: "Es ist noch keine neue Folge verfügbar.", type: .info)
+                    #endif
+                }
+            } label: { card }
+        } else if item.sourceReferenceOnly == true || item.usesSourceResume {
+            Button { AutomaticPlaybackCoordinator.shared.resume(item) } label: { card }
+        } else if item.isPlaceholder, let aniListID = item.aniListID {
             // AniList Up Next — navigate to detail to pick episode
             NavigationLink {
                 AniListDetailView(mediaId: aniListID, preloadedMedia: nil, resumeEpisodeNumber: item.episodeNumber, resumeWatchedSeconds: item.watchedSeconds)
-            } label: {
-                ContinueWatchingCardDisplay(item: item)
-            }
-            .buttonStyle(.plain)
-            .contextMenu { contextMenuItems(for: item) }
-        } else if item.streamUrl.isEmpty, let href = item.detailHref, let mid = item.moduleId {
+            } label: { card }
+        } else if item.isPlaceholder, let href = item.detailHref, let mid = item.moduleId {
             // Module Up Next — navigate to detail, activating the correct module first
             NavigationLink {
                 DetailView(item: SearchItem(title: item.mediaTitle, image: item.imageUrl, href: href), resumeEpisodeNumber: item.episodeNumber, resumeWatchedSeconds: item.watchedSeconds, moduleId: mid, aniListID: item.aniListID)
-            } label: {
-                ContinueWatchingCardDisplay(item: item)
-            }
-            .buttonStyle(.plain)
-            .contextMenu { contextMenuItems(for: item) }
+            } label: { card }
         } else {
             // In-progress item — resume directly with stored URL; PlayerView re-fetches if expired
-            Button { resume(item) } label: {
-                ContinueWatchingCardDisplay(item: item)
-            }
-            .buttonStyle(.plain)
-            .contextMenu { contextMenuItems(for: item) }
+            Button { resume(item) } label: { card }
         }
     }
 
@@ -118,7 +125,7 @@ struct ContinueWatchingSection: View {
                     .map { SubtitleTrack(title: $0.deletingPathExtension().lastPathComponent, url: $0, headers: [:]) }
                 LocalPlaybackCoordinator.shared.launch(videoURL: url, subtitle: subtitle, resumeFrom: item.watchedSeconds)
             } else {
-                ToastManager.shared.show(message: "File moved or unavailable — remove this item", type: .error)
+                ToastManager.shared.show(message: "Die Datei wurde verschoben oder ist nicht mehr verfügbar.", type: .error)
             }
             return
         }
@@ -127,13 +134,13 @@ struct ContinueWatchingSection: View {
             if let url = LocalPlaybackCoordinator.shared.resolveBookmark(data) {
                 LocalPlaybackCoordinator.shared.launch(videoURL: url, subtitle: nil, resumeFrom: item.watchedSeconds)
             } else {
-                ToastManager.shared.show(message: "File moved or unavailable — remove this item", type: .error)
+                ToastManager.shared.show(message: "Die Datei wurde verschoben oder ist nicht mehr verfügbar.", type: .error)
             }
             return
         }
         #endif
-        guard !item.streamUrl.isEmpty, let url = URL(string: item.streamUrl) else { return }
-        Logger.shared.log("[Subtitles] CW resume: item.subtitle=\(item.subtitle ?? "nil") item.subtitleHeaders=\(item.subtitleHeaders?.count ?? -1) item.allSubtitles=\(item.allSubtitles?.count ?? -1) item.detailHref=\(item.detailHref ?? "nil") item.moduleId=\(item.moduleId ?? "nil")", type: "Debug")
+        guard !item.isPlaceholder, let url = URL(string: item.streamUrl) else { return }
+        Logger.shared.log("[Subtitles] CW resume: selected=\(item.subtitle != nil) tracks=\(item.allSubtitles?.count ?? 0)", type: "Debug")
 
         // Ensure the correct module is active
         if let mid = item.moduleId, let module = ModuleManager.shared.modules.first(where: { $0.id == mid }) {
@@ -141,12 +148,15 @@ struct ContinueWatchingSection: View {
         }
 
         let stream = StreamResult(
-            title: item.streamTitle ?? item.episodeTitle ?? "Episode \(item.episodeNumber)",
+            title: item.streamTitle ?? item.episodeTitle ?? "Folge \(item.episodeNumber)",
             url: url,
             headers: item.headers ?? [:],
             subtitle: item.subtitle,
             subtitleHeaders: item.subtitleHeaders ?? [:],
-            allSubtitles: item.allSubtitles
+            allSubtitles: item.allSubtitles,
+            audioLanguage: item.audioLanguage,
+            subtitleLanguage: item.subtitleLanguage,
+            isHardsub: item.isHardsub ?? false
         )
 
         // Stored Continue Watching entries can retain a MAL ID even when the
@@ -270,17 +280,18 @@ struct ContinueWatchingSection: View {
         // this path never starts — so replaying the stored URL fails and the onStreamExpired
         // fallback silently re-extracts the ONLINE stream. Re-resolve through getStream() to
         // get a fresh, server-backed local stream and drop the online fallback entirely.
-        let isLocal = url.isFileURL || url.host == "127.0.0.1" || url.host == "localhost"
+        let isLocal = url.isFileURL || url.host == "127.0.0.1" || url.host?.lowercased() == "localhost"
         if isLocal, let download = DownloadManager.shared.completedDownload(
             mediaTitle: item.mediaTitle,
             episodeNumber: item.episodeNumber,
             aniListID: item.aniListID,
             moduleId: item.moduleId,
-            streamTitle: item.streamTitle
+            streamTitle: item.streamTitle,
+            episodeHref: item.episodeHref
         ) {
             Task {
                 guard let localStream = await DownloadManager.shared.getStream(for: download) else {
-                    ToastManager.shared.show(message: "Downloaded file is missing — re-download to play offline", type: .error)
+                    ToastManager.shared.show(message: "Der Download fehlt. Lade die Folge für die Offline-Wiedergabe erneut herunter.", type: .error)
                     return
                 }
                 PlayerPresenter.shared.presentPlayer(stream: localStream, context: context, onWatchNext: onWatchNext)
@@ -304,10 +315,10 @@ struct ContinueWatchingSection: View {
                         throw NSError(
                             domain: "Shirox.Resume", code: 2,
                             userInfo: [NSLocalizedDescriptionKey:
-                                "The saved stream expired and no replacement is available."]
+                                "Der gespeicherte Stream ist abgelaufen. Es wurde kein Ersatz gefunden."]
                         )
                     }
-                    let chosen = fresh.first(where: { $0.title == item.streamTitle })
+                    let chosen = PlaybackLanguagePolicy.preferredStream(in: fresh, current: stream)
                         ?? fresh[0]
                     PlayerPresenter.shared.presentPlayer(
                         stream: chosen, streams: fresh, context: context,
@@ -332,7 +343,9 @@ struct ContinueWatchingSection: View {
                 mediaId: playbackIdentity.aniListID, title: item.mediaTitle,
                 episode: item.episodeNumber, artwork: item.imageUrl,
                 onStreamsLoaded: { fresh, preferred, resolvedHref, resolvedCount, resolvedEpisodeHref in
-                    guard let selected = preferred ?? fresh.first else { return }
+                    guard let selected = PlaybackLanguagePolicy.preferredStream(
+                        in: fresh, current: preferred ?? stream
+                    ) ?? preferred else { return }
                     let resolvedModule = ModuleManager.shared.activeModule
                     let refreshedContext = PlayerContext(
                         mediaTitle: context.mediaTitle,
@@ -390,7 +403,7 @@ struct ContinueWatchingSection: View {
                         navTarget = .anilist(item)
                     } else {
                         ToastManager.shared.show(
-                            message: "Search for this series to choose a different source.",
+                            message: "Suche nach dem Titel, um eine andere Quelle auszuwählen.",
                             type: .error)
                     }
                 }
@@ -412,119 +425,101 @@ struct ContinueWatchingSection: View {
                 }
                 navTarget = .detail(item)
             } label: {
-                Label("View Details", systemImage: "list.bullet.below.rectangle")
+                Label("Details anzeigen", systemImage: "list.bullet.below.rectangle")
             }
         }
         if item.aniListID != nil {
             Button {
                 navTarget = .anilist(item)
             } label: {
-                Label("View on AniList", systemImage: "tv")
+                Label("Auf AniList ansehen", systemImage: "tv")
             }
         }
         Button(role: .destructive) {
             ContinueWatchingManager.shared.remove(item)
         } label: {
-            Label("Remove", systemImage: "xmark.circle")
+            Label("Aus „Weiterschauen“ entfernen", systemImage: "xmark.circle")
         }
     }
 }
 
-// MARK: - Card Display (pure visual, no tap handling)
+// MARK: - Card Display
+
+/// The card and VoiceOver must describe the same episode as the resume coordinator.
+/// A saved position can belong to a rewatch, even if a previous viewing is complete.
+struct ContinueWatchingCardInfo {
+    let isCaughtUp: Bool
+    let episode: String
+    let status: String
+    let progress: Double?
+    let remaining: String?
+    let accessibilityLabel: String
+
+    init(_ item: ContinueWatchingItem) {
+        let available = item.availableEpisodes ?? 0
+        let ongoing = item.isAiring ?? (item.totalEpisodes.map { available < $0 } ?? true)
+        isCaughtUp = item.isPlaceholder && ongoing && available > 0 && item.episodeNumber > available
+
+        let season = item.episodeHref.flatMap { ModuleSeasonRouting.seasonNumber(for: $0) } ?? item.sourceSeason
+        let number = item.episodeHref.flatMap { ModuleSeasonRouting.episodeNumber(for: $0) } ?? item.sourceEpisode
+        if isCaughtUp {
+            episode = "Bis Folge \(available)"
+        } else if item.isPlaceholder, item.sourceReferenceOnly == true, item.episodeHref == nil {
+            // The next link is resolved on tap. A guessed episode after a season finale
+            // could name a non-existent episode, e.g. season 1 episode 11 instead of S2E1.
+            episode = "Nächste Folge"
+        } else if let season, let number {
+            episode = "Staffel \(season) · Folge \(number)"
+        } else if let count = item.availableEpisodes ?? item.totalEpisodes,
+                  count >= item.episodeNumber, count > 0, number == nil {
+            episode = "Folge \(item.episodeNumber) von \(count)"
+        } else {
+            // An outdated count must never lower the actual resume target.
+            episode = "Folge \(number ?? item.episodeNumber)"
+        }
+
+        if !item.isPlaceholder, item.totalSeconds.isFinite, item.watchedSeconds.isFinite,
+           item.totalSeconds > 0, item.watchedSeconds >= 0 {
+            let position = EpisodePlaybackProgress(item)
+            progress = position.fraction
+            status = position.label
+            let seconds = item.totalSeconds - item.watchedSeconds
+            let minutes = Int(ceil(min(31_536_000, max(0, seconds)) / 60))
+            remaining = minutes > 0 ? "Noch \(minutes) Min." : nil
+            let spokenTime = minutes == 1 ? "Noch eine Minute" : "Noch \(minutes) Minuten"
+            accessibilityLabel = [item.mediaTitle, episode, "\(Int(position.fraction * 100)) Prozent",
+                                  minutes > 0 ? spokenTime : "Beendet"].joined(separator: ", ")
+        } else {
+            progress = nil
+            remaining = nil
+            if isCaughtUp {
+                status = "Alle verfügbaren Folgen gesehen"
+            } else if item.isPlaceholder {
+                status = item.sourceReferenceOnly == true ? "Jetzt abspielen" : "Als Nächstes"
+            } else {
+                status = "Fortsetzen"
+            }
+            accessibilityLabel = [item.mediaTitle, episode, status].joined(separator: ", ")
+        }
+    }
+}
 
 struct ContinueWatchingCardDisplay: View {
     let item: ContinueWatchingItem
+    let info: ContinueWatchingCardInfo
     @State private var episodeThumbnail: String?
 
-    private var progress: Double {
-        guard item.totalSeconds.isFinite, item.watchedSeconds.isFinite,
-              item.totalSeconds > 0 else { return 0 }
-        return min(max(item.watchedSeconds / item.totalSeconds, 0), 1.0)
-    }
-
-    /// Builds the episode label, e.g.:
-    ///   - "Ep 3"                   — no total known
-    ///   - "Ep 3 / 24"             — completed series
-    ///   - "Ep 3 / 5 • Ongoing"    — ongoing show (availableEpisodes < totalEpisodes or total unknown)
-    private func episodeLabelText(item: ContinueWatchingItem, prefix: String?) -> String {
-        let epPart: String
-        let avail = item.availableEpisodes
-        let total = item.totalEpisodes
-
-        if let avail {
-            let isOngoing = item.isAiring ?? (total == nil || avail < total!)
-            // Clamp the shown episode number to the aired count so a caught-up card never
-            // renders an out-of-range numerator (e.g. "Ep 9 / 8").
-            let shownEp = min(item.episodeNumber, avail)
-            if isOngoing {
-                epPart = "Ep \(shownEp) / \(avail) • Ongoing"
-            } else {
-                // completed or single-season module show
-                epPart = "Ep \(shownEp) / \(avail)"
-            }
-        } else if let total {
-            epPart = "Ep \(min(item.episodeNumber, total)) / \(total)"
-        } else {
-            epPart = "Ep \(item.episodeNumber)"
-        }
-
-        if let prefix {
-            return "\(prefix) • \(epPart)"
-        }
-        return epPart
-    }
-
-    /// A familiar streaming-app summary without assuming every episode lasts
-    /// 24 minutes or incorrectly treating an Up Next placeholder as in-progress.
-    private var watchMetadata: String {
-        var fragments: [String] = []
-        if let href = item.episodeHref,
-           let range = href.range(of: #"/staffel-\d+"#, options: .regularExpression) {
-            let season = href[range].replacingOccurrences(of: "/staffel-", with: "")
-            // Saved episodeNumber can be an absolute index across seasons.
-            // The URL contains the true per-season episode number.
-            let episode = href.range(
-                of: #"/episode-\d+"#, options: .regularExpression
-            ).flatMap { Int(href[$0].replacingOccurrences(of: "/episode-", with: "")) }
-                ?? item.episodeNumber
-            fragments.append("S\(season) · E\(episode)")
-        } else {
-            fragments.append("Episode \(item.episodeNumber)")
-        }
-        if !item.streamUrl.isEmpty, item.totalSeconds.isFinite,
-           item.watchedSeconds.isFinite, item.totalSeconds > 0 {
-            let remaining = max(0, Int(ceil((item.totalSeconds - item.watchedSeconds) / 60)))
-            fragments.append(remaining == 0 ? "Almost finished" : "\(remaining) min left")
-        } else if item.streamUrl.isEmpty {
-            fragments.append("Up next")
-        }
-        return fragments.joined(separator: "  •  ")
-    }
-
-    private var isWatched: Bool {
-        ContinueWatchingManager.shared.isWatched(
-            aniListID: item.aniListID,
-            moduleId: item.moduleId,
-            mediaTitle: item.mediaTitle,
-            episodeNumber: item.episodeNumber
-        )
-    }
-
-    /// A placeholder whose target episode is one past the currently-aired count on an
-    /// ongoing show — i.e. the user has watched everything available and is waiting for more.
-    private var isCaughtUp: Bool {
-        guard item.streamUrl.isEmpty, let avail = item.availableEpisodes else { return false }
-        let ongoing = item.isAiring ?? (item.totalEpisodes == nil || avail < (item.totalEpisodes ?? 0))
-        return ongoing && item.episodeNumber > avail
-    }
-
     private var displayImageUrl: String {
-        episodeThumbnail ?? item.thumbnailUrl ?? item.imageUrl
+        [episodeThumbnail, item.thumbnailUrl, item.imageUrl].compactMap { $0 }.first { !$0.isEmpty } ?? ""
+    }
+
+    private var icon: String {
+        if info.isCaughtUp { return "checkmark.circle.fill" }
+        return item.isPlaceholder ? "arrow.right.circle.fill" : "play.fill"
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // Thumbnail (16:9)
+        VStack(alignment: .leading, spacing: 5) {
             Color.clear
                 .aspectRatio(16/9, contentMode: .fit)
                 .overlay(
@@ -535,140 +530,83 @@ struct ContinueWatchingCardDisplay: View {
                 .overlay(
                     LinearGradient(
                         stops: [
-                            .init(color: .clear, location: 0.5),
-                            .init(color: .black.opacity(0.75), location: 1)
+                            .init(color: .clear, location: 0.45),
+                            .init(color: .black.opacity(0.85), location: 1)
                         ],
                         startPoint: .top,
                         endPoint: .bottom
                     )
                 )
-                .overlay(alignment: .bottomLeading) {
-                    HStack(spacing: 4) {
-                        if !item.streamUrl.isEmpty && !isWatched {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 8, weight: .bold))
-                            Text(episodeLabelText(item: item, prefix: nil))
-                                .font(.caption2.weight(.medium))
-                        } else if isCaughtUp {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 10, weight: .bold))
-                            Text(episodeLabelText(item: item, prefix: "Caught up"))
-                                .font(.caption2.weight(.bold))
-                        } else {
-                            Image(systemName: "arrow.right.circle.fill")
-                                .font(.system(size: 10, weight: .bold))
-                            Text(episodeLabelText(item: item, prefix: "Up Next"))
-                                .font(.caption2.weight(.bold))
-                        }
+                .overlay(alignment: .topTrailing) {
+                    if let remaining = info.remaining {
+                        Text(remaining)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.black.opacity(0.72), in: Capsule())
+                            .padding(8)
                     }
-                    .foregroundStyle(.white.opacity(0.9))
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 8)
+                }
+                .overlay(alignment: .bottomLeading) {
+                    HStack(spacing: 5) {
+                        Image(systemName: icon)
+                        Text(info.episode)
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .padding(10)
                 }
                 .overlay(alignment: .bottom) {
-                    if !item.streamUrl.isEmpty && !isWatched {
+                    if let progress = info.progress {
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
-                                Color.white.opacity(0.2)
-                                Color.primary
-                                    .frame(width: geo.size.width * progress)
-                                    .shadow(color: Color.primary.opacity(0.5), radius: 3, x: 0, y: 0)
+                                Color.white.opacity(0.25)
+                                Color.white.frame(width: geo.size.width * progress)
                             }
                         }
-                        .frame(height: 3)
+                        .frame(height: 4)
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .shadow(color: .black.opacity(0.3), radius: 6, x: 0, y: 3)
 
-            // Title below thumbnail
             Text(item.mediaTitle)
-                .font(.caption)
-                .fontWeight(.semibold)
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
-                .lineLimit(1)
-            HStack(spacing: 6) {
-                Image(systemName: item.streamUrl.isEmpty ? "forward.end.fill" : "play.fill")
-                    .font(.system(size: 9, weight: .semibold))
-                Text(watchMetadata).lineLimit(1)
-            }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Text(info.status)
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
         }
-        .task(id: item.id) {
-            // Resolve the episode-specific thumbnail via the same robust waterfall the
-            // detail episode rows use. getEpisode handles the absolute↔relative episode-number
-            // offset that module-sourced numbers need — a plain `.episode == n` match misses
-            // those and would fall through to a series poster. Only fall back to series
-            // artwork when no per-episode image exists.
-            let id: Int?
-            let provider: ProviderType
-            if let aid = item.aniListID {
-                id = aid; provider = .anilist
-            } else if let mid = item.malID {
-                id = mid; provider = .mal
-            } else {
-                id = nil; provider = .anilist
-            }
-            guard let id else { return }
-
-            if let thumb = await TVDBMappingService.shared.getEpisode(
-                for: id, episodeNumber: item.episodeNumber, provider: provider)?.thumbnail {
+        .multilineTextAlignment(.leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(info.accessibilityLabel))
+        // Sync may keep a card's UUID while advancing to a different episode.
+        .task(id: thumbnailKey) {
+            episodeThumbnail = nil
+            guard let id = item.aniListID ?? item.malID else { return }
+            let provider: ProviderType = item.aniListID == nil ? .mal : .anilist
+            if !info.isCaughtUp, let thumb = await TVDBMappingService.shared.getEpisode(
+                for: id, episodeNumber: item.episodeNumber, provider: provider)?.thumbnail, !thumb.isEmpty {
+                guard !Task.isCancelled else { return }
                 episodeThumbnail = thumb
                 return
             }
+            guard !Task.isCancelled, item.thumbnailUrl?.isEmpty != false else { return }
             let artwork = await TVDBMappingService.shared.getArtwork(for: id, provider: provider)
+            guard !Task.isCancelled else { return }
             episodeThumbnail = artwork.fanart ?? artwork.poster
         }
     }
-}
 
-// MARK: - Card Thumbnail
-
-/// URLSession-based image loader. More reliable than AsyncImage in scrollable
-/// containers — @State survives parent re-renders and the task only runs once
-/// per URL, not re-firing on every SwiftUI update cycle.
-private struct CardThumbnail: View {
-    let urlString: String
-    #if os(iOS) || os(tvOS)
-    @State private var platformImage: UIImage?
-    private static let cache = NSCache<NSString, UIImage>()
-    #else
-    @State private var platformImage: NSImage?
-    private static let cache = NSCache<NSString, NSImage>()
-    #endif
-
-    var body: some View {
-        Group {
-            if let platformImage {
-                #if os(iOS) || os(tvOS)
-                Image(uiImage: platformImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                #else
-                Image(nsImage: platformImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                #endif
-            } else {
-                Color.gray.opacity(0.3)
-            }
-        }
-        .task(id: urlString) {
-            guard !urlString.isEmpty, let url = URL(string: urlString) else { return }
-            if let cached = Self.cache.object(forKey: urlString as NSString) {
-                platformImage = cached
-                return
-            }
-            guard let (data, _) = try? await URLSession.shared.data(from: url) else { return }
-            #if os(iOS) || os(tvOS)
-            guard let loaded = UIImage(data: data) else { return }
-            #else
-            guard let loaded = NSImage(data: data) else { return }
-            #endif
-            Self.cache.setObject(loaded, forKey: urlString as NSString)
-            platformImage = loaded
-        }
+    private var thumbnailKey: String {
+        "\(item.aniListID ?? 0):\(item.malID ?? 0):\(item.episodeNumber):\(info.isCaughtUp)"
     }
 }
 

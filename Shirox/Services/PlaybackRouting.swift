@@ -84,7 +84,23 @@ enum PlaybackRouting {
     /// to the very start loses nothing by being ignored here; silently discarding an hour of
     /// progress can't be undone from inside the app.
     static func shouldDiscardPositionWrite(position: Double, lastSaved: Double) -> Bool {
-        position <= 0.5 && lastSaved > 30
+        !position.isFinite || position < 0 || (position <= 0.5 && lastSaved > 30)
+    }
+
+    /// Validate against the previous checkpoint *before* moving it. The player
+    /// can report several zero/near-zero ticks while a replacement item seeks.
+    static func checkpoint(position: Double, duration: Double, lastSaved: Double,
+                           pendingResume: Double?, periodic: Bool) -> Double? {
+        guard duration.isFinite, duration > 0,
+              !shouldDiscardPositionWrite(position: position, lastSaved: lastSaved),
+              pendingResume == nil,
+              !periodic || abs(position - lastSaved) >= 10 else { return nil }
+        return min(position, duration)
+    }
+
+    static func recoveryPosition(position: Double, lastSaved: Double, pendingResume: Double?) -> Double {
+        if let target = pendingResume, target.isFinite, target > 0 { return target }
+        return shouldDiscardPositionWrite(position: position, lastSaved: lastSaved) ? lastSaved : position
     }
 
     /// Failed-item KVO, stall detection and background restoration all share one

@@ -10,6 +10,72 @@ import XCTest
 /// jumped to S1 E2 instead of S2 E2. The fix anchors on list position, not number.
 final class EpisodeNavigatorTests: XCTestCase {
 
+    func testDetailIndexKeepsSeasonLocalRowsDistinctAndFirstDuplicateStable() {
+        let show = "https://serienstream.to/serie/example"
+        let first = EpisodeLink(number: 1, href: show + "/staffel-1/episode-1")
+        let next = EpisodeLink(number: 11, href: show + "/staffel-2/episode-1")
+        let alias = EpisodeLink(number: 11, href: show + "/staffel-2/episode-1/")
+        let index = DetailEpisodeSequence.index([first, next, alias])
+        XCTAssertEqual(index[1]?[1], first)
+        XCTAssertEqual(index[2]?[1], next)
+        XCTAssertEqual(index[2]?.count, 1)
+        XCTAssertNil(index[2]?[11])
+    }
+
+    func testDetailNextUsesCompleteDisplayedCatalogueAndCanRefreshInSeasonTwo() throws {
+        let show = "https://serienstream.to/serie/example"
+        let finale = EpisodeLink(number: 10, href: show + "/staffel-1/episode-10")
+        let premiere = EpisodeLink(number: 11, href: show + "/staffel-2/episode-1")
+        let second = EpisodeLink(number: 12, href: show + "/staffel-2/episode-2")
+        let all = [finale, premiere, second]
+        let launch = DetailEpisodeSequence(playing: finale, displayed: all, resolved: [finale])
+        let step = try XCTUnwrap(DetailEpisodeSequence.next(after: finale.href, number: 10,
+            in: launch.episodes, trackedSeason: false))
+        XCTAssertEqual(step.episode, premiere)
+        XCTAssertEqual(step.number, 11)
+        XCTAssertEqual(EpisodeNavigator.resolve(href: step.episode.href, orNumber: step.number,
+            in: launch.episodes), premiere)
+        XCTAssertEqual(DetailEpisodeSequence.next(after: premiere.href, number: step.number,
+            in: launch.episodes, trackedSeason: false)?.number, 12)
+        XCTAssertNil(DetailEpisodeSequence.next(after: second.href, number: 12,
+            in: launch.episodes, trackedSeason: false))
+    }
+
+    func testDirectSeasonTwoLaunchRestoresGlobalProgressNumberFromDisplayedCatalogue() {
+        let direct = EpisodeLink(number: 1, href: "https://aniworld.cc/anime/show/staffel-2/episode-1")
+        let linked = EpisodeLink(number: 25, href: "https://aniworld.to/anime/stream/show/staffel-2/episode-1")
+        let following = EpisodeLink(number: 26, href: "https://aniworld.to/anime/stream/show/staffel-2/episode-2")
+        let launch = DetailEpisodeSequence(playing: direct, displayed: [linked, following], resolved: [])
+        XCTAssertEqual(launch.playing, linked)
+        XCTAssertEqual(DetailEpisodeSequence.next(after: direct.href, number: Int(launch.playing.number),
+            in: launch.episodes, trackedSeason: false)?.number, 26)
+        XCTAssertEqual(DetailEpisodeSequence.next(after: direct.href, number: 1,
+            in: launch.episodes, trackedSeason: true)?.number, 2)
+    }
+
+    func testDetailSequenceDoesNotAdoptUnmatchedCatalogueOrCrossShows() {
+        let one = EpisodeLink(number: 1, href: "https://aniworld.to/anime/a/staffel-1/episode-1")
+        let another = EpisodeLink(number: 2, href: "https://aniworld.to/anime/b/staffel-1/episode-2")
+        let launch = DetailEpisodeSequence(playing: one, displayed: [another], resolved: [])
+        XCTAssertEqual(launch.episodes, [one])
+        XCTAssertNil(DetailEpisodeSequence.next(after: one.href, number: 1,
+            in: [one, another], trackedSeason: false))
+    }
+
+    func testTrackedAnimeCannotAdvancePastEntryOrGuessFromSeasonRelativeNumber() {
+        let episodes = twoSeasonChain()
+        XCTAssertNil(DetailEpisodeSequence.next(after: "s2/ep4", number: 4, in: episodes, trackedSeason: true))
+        XCTAssertNil(DetailEpisodeSequence.next(after: "deleted", number: 4, in: episodes, trackedSeason: true))
+        XCTAssertNil(DetailEpisodeSequence.next(after: nil, number: 4, in: episodes, trackedSeason: true))
+        XCTAssertNil(DetailEpisodeSequence.next(after: "s2/ep2", number: 2, in: episodes, trackedSeason: true, limit: 2))
+        XCTAssertEqual(DetailEpisodeSequence.next(after: nil, number: 8, in: episodes, trackedSeason: true)?.number, 9)
+
+        let finale = EpisodeLink(number: 10, href: "https://aniworld.to/anime/show/staffel-1/episode-10")
+        let premiere = EpisodeLink(number: 11, href: "https://aniworld.to/anime/show/staffel-2/episode-1")
+        XCTAssertNil(DetailEpisodeSequence.next(after: finale.href, number: 10,
+            in: [finale, premiere], trackedSeason: true))
+    }
+
     /// S1 1–12 then S2 1–4. hrefs are unique per episode even though numbers repeat.
     private func twoSeasonChain() -> [EpisodeLink] {
         let s1 = (1...12).map { EpisodeLink(number: Double($0), href: "s1/ep\($0)") }
@@ -103,6 +169,37 @@ final class EpisodeNavigatorTests: XCTestCase {
         let eps = twoSeasonChain()
         let next = EpisodeNavigator.next(afterHref: "s2/ep1", orNumber: 1, in: eps)
         XCTAssertEqual(next?.href, "s2/ep2")
+    }
+
+    func testNextAfterTerminalHrefDoesNotReuseAnotherEpisodesNumber() {
+        let episodes = [EpisodeLink(number: 1, href: "s1/ep1"),
+                        EpisodeLink(number: 2, href: "s1/ep2"),
+                        EpisodeLink(number: 3, href: "s2/ep1")]
+        // The player can label S2 E1 as 1 even when the catalogue calls it 3.
+        XCTAssertNil(EpisodeNavigator.next(afterHref: "s2/ep1", orNumber: 1, in: episodes))
+    }
+
+    func testLegacyAniWorldHrefResolvesThroughCanonicalEpisodeIdentity() {
+        let first = EpisodeLink(number: 23, href: "https://aniworld.to/anime/stream/title/staffel-2/episode-1")
+        let last = EpisodeLink(number: 24, href: "https://aniworld.to/anime/stream/title/staffel-2/episode-2")
+        let episodes = [first, last]
+        let firstAlias = "https://aniworld.cc/anime/title/staffel-2/episode-1/"
+        let lastAlias = "https://aniworld.cc/anime/title/staffel-2/episode-2/"
+
+        XCTAssertEqual(EpisodeNavigator.next(afterHref: firstAlias, orNumber: 1, in: episodes), last)
+        XCTAssertEqual(EpisodeNavigator.resolve(href: lastAlias, orNumber: 23, in: episodes), last)
+        XCTAssertNil(EpisodeNavigator.next(afterHref: lastAlias, orNumber: 23, in: episodes))
+    }
+
+    func testUnmatchedSavedHrefCannotRefetchOrAdvanceFromAnotherSeason() {
+        let episodes = [EpisodeLink(number: 1, href: "s1/ep1"), EpisodeLink(number: 2, href: "s1/ep2")]
+        XCTAssertNil(EpisodeNavigator.resolve(href: "s2/ep1", orNumber: 1, in: episodes))
+        XCTAssertNil(EpisodeNavigator.next(afterHref: "s2/ep1", orNumber: 1, in: episodes))
+    }
+
+    func testUnknownModuleHrefDoesNotDiscardEpisodeQuery() {
+        let episodes = [EpisodeLink(number: 1, href: "https://example.test/episode?id=1")]
+        XCTAssertNil(EpisodeNavigator.resolve(href: "https://example.test/episode?id=2", orNumber: 1, in: episodes))
     }
 
     /// Legacy items (no saved href) on a flat multi-season list: number 1 occurs in both
