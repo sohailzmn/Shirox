@@ -56,16 +56,28 @@ final class GermanFilmCatalog: ObservableObject {
         return true
     }
 
-    func search(_ query: String) async throws -> [CatalogTitle] {
+    func search(_ query: String, onResults: ([CatalogTitle]) -> Void = { _ in }) async throws -> [CatalogTitle] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return [] }
-        async let ard = try? ARDFilms.rows(query: term)
-        async let zdf = try? ZDFFilmSource.shared.films(query: term)
-        let (a, z) = await (ard, zdf)
-        try Task.checkCancellation()
         let cached = (ardRows.flatMap(\.titles) + zdfTitles).filter { $0.name.localizedStandardContains(term) }
-        let matches = Self.merge((a ?? []).flatMap(\.titles) + (z ?? []) + cached, query: term)
-        if matches.isEmpty && (a == nil || z == nil) { throw FilmPlaybackError.connection }
+        if !cached.isEmpty { onResults(Self.merge(cached, query: term)) }
+        // Display the first broadcaster's results immediately, even when the
+        // other broadcaster is offline or waiting for a network timeout.
+        var found: [CatalogTitle] = []
+        var incomplete = false
+        await withTaskGroup(of: [CatalogTitle]?.self) { group in
+            group.addTask { try? await ARDFilms.rows(query: term).flatMap(\.titles) }
+            group.addTask { try? await ZDFFilmSource.shared.films(query: term) }
+            for await batch in group {
+                guard !Task.isCancelled else { return }
+                guard let batch else { incomplete = true; continue }
+                found.append(contentsOf: batch)
+                if !batch.isEmpty { onResults(Self.merge(found + cached, query: term)) }
+            }
+        }
+        try Task.checkCancellation()
+        let matches = Self.merge(found + cached, query: term)
+        if matches.isEmpty && incomplete { throw FilmPlaybackError.connection }
         return matches
     }
 

@@ -129,7 +129,10 @@ final class SearchViewModel: ObservableObject {
         filmTask = Task {
             defer { if !Task.isCancelled { filmsLoading = false } }
             do {
-                let titles = try await GermanFilmCatalog.shared.search(q)
+                let titles = try await GermanFilmCatalog.shared.search(q) { partial in
+                    guard !Task.isCancelled else { return }
+                    filmResults = Self.sourcedFilms(partial)
+                }
                 guard !Task.isCancelled else { return }
                 filmResults = Self.sourcedFilms(titles)
             } catch {

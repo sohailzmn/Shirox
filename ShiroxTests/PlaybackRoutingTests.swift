@@ -470,6 +470,29 @@ final class PlaybackRoutingTests: XCTestCase {
         }
     }
 
+    @MainActor func testGermanFilmDetailSnapshot() async throws {
+        let title = CatalogTitle(id: "preview", remoteID: 0, kind: .movie, name: "Der letzte Sommertag",
+            synopsis: "Zwei Freunde treffen sich nach vielen Jahren an einem kleinen See wieder.",
+            year: "2025", sourceHref: "preview", moduleID: GermanFilmCatalog.moduleID,
+            filmChannel: "ZDF", durationMinutes: 94)
+        let size = CGSize(width: 1024, height: 768)
+        let controller = UIHostingController(rootView: NavigationStack { CatalogDetailScreen(title: title) }
+            .environment(\.horizontalSizeClass, .regular).preferredColorScheme(.dark))
+        let window = UIWindow(frame: CGRect(origin: .zero, size: size))
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+        controller.view.frame = window.bounds
+        controller.view.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let image = UIGraphicsImageRenderer(size: size).image { _ in
+            controller.view.drawHierarchy(in: controller.view.bounds, afterScreenUpdates: true)
+        }
+        let path = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("catalog-detail-film-ipad.png")
+        try XCTUnwrap(image.pngData()).write(to: path)
+    }
+
     @MainActor func testEpisodeProgressVisualSnapshot() async throws {
         let saved = ContinueWatchingItem(id: UUID(), mediaTitle: "Serienvorschau", episodeNumber: 3,
             episodeTitle: nil, imageUrl: "", streamUrl: "https://media.example/unused", headers: nil,

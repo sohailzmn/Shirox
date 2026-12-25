@@ -209,8 +209,8 @@ final class ContinueWatchingCardTests: XCTestCase {
         XCTAssertEqual(info.accessibilityLabel, "Testserie, Staffel 2 · Folge 6, 50 Prozent, Noch 10 Minuten")
     }
 
-    private func filmItem() -> ContinueWatchingItem {
-        let href = "https://api.ardmediathek.de/page-gateway/pages/ard/item/abc"
+    private func filmItem(id: String = "abc") -> ContinueWatchingItem {
+        let href = "https://api.ardmediathek.de/page-gateway/pages/ard/item/" + id
         return ContinueWatchingItem(
             id: UUID(), mediaTitle: "Testfilm", episodeNumber: 1,
             episodeTitle: nil, imageUrl: "", streamUrl: "",
@@ -261,8 +261,14 @@ final class ContinueWatchingCardTests: XCTestCase {
         XCTAssertEqual(restored.kind, .movie)
         XCTAssertEqual(restored.sourceHref, film.detailHref)
         XCTAssertEqual(restored.name, film.mediaTitle)
+        var remake = filmItem(id: "def")
+        manager.save(remake)
+        XCTAssertEqual(manager.items.count, 2)
         film.watchedSeconds = film.totalSeconds
         manager.save(film)
+        XCTAssertEqual(manager.items.map(\.detailHref), [remake.detailHref])
+        remake.watchedSeconds = remake.totalSeconds
+        manager.save(remake)
         XCTAssertTrue(manager.items.isEmpty)
     }
 

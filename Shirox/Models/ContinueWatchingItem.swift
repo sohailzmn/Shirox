@@ -108,6 +108,7 @@ extension ContinueWatchingItem {
     /// Keep a single card across catalogue URL changes and renamed modules. Only
     /// recognised source routes have well-defined episode-to-show mappings.
     var historyShowHref: String? {
+        if moduleId == GermanFilmCatalog.moduleID { return detailHref }
         for case let href? in [episodeHref, detailHref] where SourceCatalogRouting.kind(for: href) != nil {
             return PlaybackHistoryIdentity.show(href)
         }
