@@ -3,7 +3,7 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Only JustWatch's own free German player. A search result or another
+/// Only JustWatch's own free player in Germany. A search result or another
 /// provider's offer never suffices to construct a playback URL.
 @MainActor
 final class JustWatchFilmSource {
@@ -300,26 +300,29 @@ final class JustWatchFilmSource {
             if hours + minutes > 0 { film.durationMinutes = hours * 60 + minutes }
         }
         do {
-            let url = try verifiedPlayerURL(html, movie: movie, href: href)
+            let (url, audio) = try verifiedPlayer(html, movie: movie, href: href)
             var verified = film
             verified.filmChannel = provider
-            return Details(title: film, playback: .success(FilmPortalPage(title: verified, playerURL: url)))
+            verified.filmAudio = audio
+            return Details(title: film, playback: .success(FilmPortalPage(title: verified, playerURL: url, audioLanguage: audio)))
         } catch let reason as FilmPlaybackError {
             return Details(title: film, playback: .failure(reason))
         }
     }
 
-    private nonisolated static func verifiedPlayerURL(_ html: String, movie: Object, href: String) throws -> URL {
+    private nonisolated static func verifiedPlayer(_ html: String, movie: Object, href: String) throws -> (URL, String) {
         let offers = containers("offer-container", in: html).filter {
             $0.contains("alt=\"\(provider)\"") &&
             $0.range(of: #"<p class="offer__label__text"[^>]*>\s*<span[^>]*>\s*Kostenlos\s*</span>"#,
                      options: .regularExpression) != nil
         }
         guard !offers.isEmpty else { throw FilmPlaybackError.unavailable }
-        guard offers.contains(where: { offer in
+        let presentations = offers.flatMap { offer in
             captures(#"<p class="offer__presentation__info"[^>]*>(.*?)</p>"#, offer)
-                .contains { $0.range(of: #"\bDeutsch\b"#, options: .regularExpression) != nil }
-        }) else { throw FilmPlaybackError.language }
+        }.map { $0.replacingOccurrences(of: #"<[^>]*>"#, with: " ", options: .regularExpression) }
+        let hasGerman = presentations.contains { $0.range(of: #"\bDeutsch\b"#, options: .regularExpression) != nil }
+        let hasEnglish = presentations.contains { $0.range(of: #"\bEnglisch\b"#, options: .regularExpression) != nil }
+        guard hasGerman || hasEnglish else { throw FilmPlaybackError.language }
 
         // The same movie's own WatchAction must publish this exact free URL.
         let link = href + "?package=jwt"
@@ -333,8 +336,17 @@ final class JustWatchFilmSource {
             throw FilmPlaybackError.region
         }
         let info = offer["additionalProperty"] as? [Object] ?? []
-        if let audio = info.first(where: { $0["name"] as? String == "audioLanguage" }),
-           (audio["value"] as? [String])?.contains("de") != true { throw FilmPlaybackError.language }
-        return url
+        guard let audio = info.first(where: { $0["name"] as? String == "audioLanguage" }) else {
+            guard hasGerman else { throw FilmPlaybackError.language }
+            return (url, "de")
+        }
+        // An English fallback needs matching audio metadata on this exact
+        // WatchAction. Never infer it from subtitles or a different provider.
+        guard let values = audio["value"] else { throw FilmPlaybackError.language }
+        let languages = FilmAudioMetadata.languages(values)
+        guard hasGerman == languages.contains("de") else { throw FilmPlaybackError.language }
+        if hasGerman { return (url, "de") }
+        guard hasEnglish, languages.contains("en") else { throw FilmPlaybackError.language }
+        return (url, "en")
     }
 }

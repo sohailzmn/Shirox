@@ -3,6 +3,24 @@ import Foundation
 import FoundationNetworking
 #endif
 
+/// Language metadata belongs to the publisher's movie or video, never to the
+/// language of the catalogue page or its subtitle list.
+enum FilmAudioMetadata {
+    static func languages(_ metadata: Any) -> Set<String> {
+        let values = metadata as? [String] ?? [metadata as? String ?? ""]
+        return Set(values.compactMap { value -> String? in
+            let code = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            switch code {
+            case "de", "deu", "ger", "deutsch", "german": return "de"
+            case "en", "eng", "englisch", "english": return "en"
+            default:
+                guard code.range(of: #"^(?:de|en)[-_][a-z]{2}$"#, options: .regularExpression) != nil else { return nil }
+                return String(code.prefix(2))
+            }
+        })
+    }
+}
+
 /// Index only the German film collection. The public film page identifies the
 /// publisher's own web player, which handles playback, advertising and consent.
 @MainActor
@@ -159,14 +177,17 @@ final class DailymeFilmSource {
         guard movie["isAccessibleForFree"] as? Bool == true, video["isAccessibleForFree"] as? Bool == true else {
             throw FilmPlaybackError.restricted
         }
-        // The German collection offers German audio. Reject an explicitly
-        // foreign-only listing if the publisher marks one on the detail page.
+        // A missing language tag keeps the existing German collection default.
+        // English must be explicit, and never wins against a German track.
+        var supported: Set<String>?
         for object in [movie, video] {
             guard let language = object["inLanguage"] else { continue }
-            let values = language as? [String] ?? [language as? String ?? ""]
-            guard values.contains(where: { ["de", "deu", "ger", "deutsch"].contains($0.lowercased().components(separatedBy: "-")[0]) })
-            else { throw FilmPlaybackError.language }
+            let languages = FilmAudioMetadata.languages(language)
+            let common = supported?.intersection(languages) ?? languages
+            guard !common.isEmpty else { throw FilmPlaybackError.language }
+            supported = common
         }
+        let audio = supported.map { $0.contains("de") ? "de" : "en" }
         var result = CatalogTitle(id: href, remoteID: 0, kind: .movie, name: name,
                                   poster: title.poster ?? image(movie["image"] as? String),
                                   backdrop: image(movie["image"] as? String) ?? title.backdrop,
@@ -180,6 +201,7 @@ final class DailymeFilmSource {
             guard hours <= 12, minutes <= 720, seconds <= 59, hours + minutes > 0 else { throw FilmPlaybackError.unavailable }
             result.durationMinutes = hours * 60 + minutes + (seconds >= 30 ? 1 : 0)
         }
-        return FilmPortalPage(title: result, playerURL: playerURL)
+        result.filmAudio = audio
+        return FilmPortalPage(title: result, playerURL: playerURL, audioLanguage: audio ?? "de")
     }
 }

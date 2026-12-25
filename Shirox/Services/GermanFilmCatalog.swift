@@ -8,7 +8,7 @@ enum FilmPlaybackError: LocalizedError {
         case .unavailable: return "Dieser Film ist bei diesem Anbieter nicht mehr verfügbar."
         case .region: return "Dieser Film ist in deiner Region nicht verfügbar."
         case .restricted: return "Der Anbieter verlangt eine Anmeldung oder Altersfreigabe oder erlaubt keine externe Wiedergabe."
-        case .language: return "Keine deutsche Fassung für diesen Film verfügbar."
+        case .language: return "Keine deutsche oder englische Tonspur verfügbar."
         case .connection: return "Der Anbieter liefert gerade kein abspielbares Video. Bitte später erneut versuchen."
         }
     }
@@ -45,7 +45,7 @@ enum KinoXFilmSearch {
                   let url = URL(string: row[1]) else { continue }
             let name = String(label.dropLast(ending.count)).trimmingCharacters(in: .whitespacesAndNewlines)
             guard GermanFilmCatalog.sameName(name, as: title), unique.insert(row[1]).inserted,
-                  url.lastPathComponent.range(of: #"(?i)(?:^|[-_])(?:trailer|teaser|premiere|staffel|episode|serie|omu|ov|englisch|english)(?:[-_.]|\z)"#,
+                  url.lastPathComponent.range(of: #"(?i)(?:^|[-_])(?:trailer|teaser|premiere|staffel|episode|serie)(?:[-_.]|\z)"#,
                                               options: .regularExpression) == nil else { continue }
             let candidate = CatalogTitle(id: row[1], remoteID: 0, kind: .movie, name: title.name,
                 poster: title.poster, year: title.year, sourceHref: row[1], moduleID: GermanFilmCatalog.moduleID,
@@ -141,7 +141,8 @@ final class GermanFilmCatalog: ObservableObject {
         let ranked = unique.filter { $0.filmChannel == "JustWatch TV Free" }
             + unique.filter { $0.filmChannel == "dailyme" }
             + unique.filter { $0.filmChannel != "dailyme" && $0.filmChannel != "JustWatch TV Free" }
-        return ranked.filter(exact) + ranked.filter { !exact($0) }
+        let ordered = ranked.filter { $0.filmAudio != "en" } + ranked.filter { $0.filmAudio == "en" }
+        return ordered.filter(exact) + ordered.filter { !exact($0) }
     }
 
     nonisolated static func title(for item: ContinueWatchingItem) -> CatalogTitle? {
@@ -155,7 +156,8 @@ final class GermanFilmCatalog: ObservableObject {
                             poster: item.imageUrl.isEmpty ? nil : item.imageUrl, backdrop: item.thumbnailUrl,
                             year: item.filmYear, sourceHref: href, moduleID: moduleID, filmChannel: channel,
                             durationMinutes: (1...86400).contains(item.totalSeconds)
-                                ? Int((item.totalSeconds / 60).rounded()) : nil)
+                                ? Int((item.totalSeconds / 60).rounded()) : nil,
+                            filmAudio: item.audioLanguage)
     }
 
     func resolve(_ title: CatalogTitle) async throws -> FilmPortalPage {
@@ -178,15 +180,33 @@ final class GermanFilmCatalog: ObservableObject {
 
     /// Only playback can change providers. Detail checks stay scoped to the
     /// selected page so an unavailable title never acquires an unrelated offer.
-    func resolveForPlayback(_ title: CatalogTitle) async throws -> FilmPortalPage {
+    func resolveForPlayback(_ title: CatalogTitle, cached: FilmPortalPage? = nil) async throws -> FilmPortalPage {
         try Task.checkCancellation()
-        do { return try await resolve(title) }
-        catch {
+        let direct: FilmPortalPage
+        do {
+            if let cached, cached.historyTitle.id == title.id, cached.accepts(cached.playerURL) {
+                direct = cached
+            } else {
+                direct = try await resolve(title)
+            }
+        } catch {
             try Task.checkCancellation()
             let original = error
             do { return try await resolveAlternative(for: title) }
             catch FilmPlaybackError.unavailable { throw original }
         }
+        guard direct.audioLanguage == "en" else { return direct }
+        // Keep the English offer even if a different provider is offline.
+        let other = try? await resolveAlternative(for: direct.historyTitle)
+        try Task.checkCancellation()
+        return Self.preferred(direct, other)
+    }
+
+    nonisolated static func preferred(_ current: FilmPortalPage, _ other: FilmPortalPage?) -> FilmPortalPage {
+        guard let other else { return current }
+        if current.audioLanguage != other.audioLanguage { return other.audioLanguage == "de" ? other : current }
+        if current.title.durationMinutes == nil, other.title.durationMinutes != nil { return other }
+        return current
     }
 
     private enum Portal: String, CaseIterable, Sendable {
@@ -227,8 +247,8 @@ final class GermanFilmCatalog: ObservableObject {
                 switch result {
                 case .success(let page?):
                     // Prefer a complete player page over an index entry with no runtime.
-                    if page.title.durationMinutes == nil {
-                        backup = page
+                    if page.title.durationMinutes == nil || page.audioLanguage == "en" {
+                        backup = backup.map { Self.preferred($0, page) } ?? page
                         continue
                     }
                     group.cancelAll()
@@ -299,7 +319,9 @@ final class GermanFilmCatalog: ObservableObject {
     nonisolated static func matchingAlternative(for title: CatalogTitle, pages: [FilmPortalPage]) -> FilmPortalPage? {
         guard let source = Portal(title), eligible(title) else { return nil }
         var match: FilmPortalPage?
-        for page in pages {
+        let preferredLanguage = pages.sorted { $0.audioLanguage == "de" && $1.audioLanguage != "de" }
+        for page in preferredLanguage {
+            if let match, match.audioLanguage != page.audioLanguage { continue }
             let film = page.title
             guard let provider = Portal(film), provider != source, film.filmChannel == provider.rawValue,
                   page.requestedTitle == nil, page.accepts(page.playerURL), eligible(film),
@@ -313,13 +335,30 @@ final class GermanFilmCatalog: ObservableObject {
     }
 }
 
+enum FilmLookupIssue { case missing, englishOnly, denied }
+
 struct FilmPortalPage: Sendable {
     let title: CatalogTitle
     let playerURL: URL
     var requestedTitle: CatalogTitle? = nil
+    var audioLanguage: String = "de"
     var historyTitle: CatalogTitle { requestedTitle ?? title }
 
     var isKinoX: Bool { title.filmChannel == "KinoX" }
+
+    /// An English-only match may be replayed once after all other German
+    /// candidates are exhausted. A denied host is never tried again.
+    static func remaining(after issue: FilmLookupIssue, in choices: [Self]) -> [Self] {
+        guard var current = choices.first else { return [] }
+        var rest = Array(choices.dropFirst())
+        if issue == .denied { return rest.filter { !$0.isKinoX } }
+        if issue == .englishOnly, current.audioLanguage != "en", !rest.isEmpty,
+           !rest.contains(where: { $0.audioLanguage == "en" }) {
+            current.audioLanguage = "en"
+            rest.append(current)
+        }
+        return rest
+    }
 
     /// A redirect to a different film must never receive this film's progress.
     func accepts(_ url: URL) -> Bool {
@@ -360,7 +399,7 @@ struct FilmPortalPage: Sendable {
             isAiring: false, lastWatchedAt: Date(), thumbnailUrl: historyTitle.backdrop ?? title.backdrop)
         record.sourceReferenceOnly = true
         record.filmYear = historyTitle.year
-        record.audioLanguage = "de"
+        record.audioLanguage = audioLanguage
         return record
     }
 }

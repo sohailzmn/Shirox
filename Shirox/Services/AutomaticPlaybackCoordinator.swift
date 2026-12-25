@@ -154,30 +154,31 @@ final class AutomaticPlaybackCoordinator {
                   directOfferMissing: Bool = false) {
         let operation: @MainActor () async throws -> Void = {
             let page: FilmPortalPage
-            if let resolved, resolved.historyTitle.id == title.id, resolved.accepts(resolved.playerURL) {
-                page = resolved
-            } else {
-                do {
-                    if directOfferMissing {
-                        page = try await GermanFilmCatalog.shared.resolveAlternative(for: title)
-                    } else {
-                        page = try await GermanFilmCatalog.shared.resolveForPlayback(title)
-                    }
-                } catch {
-                    try Task.checkCancellation()
-                    #if os(iOS)
-                    if let searchURL = KinoXFilmSearch.request(for: title) {
-                        PlayerPresenter.shared.presentMovieLookup(title: title, searchURL: searchURL, saved: saved)
-                        return
-                    }
-                    #endif
-                    CatalogAvailabilityStore.shared.set(id: title.id, state: .unavailable)
-                    throw (error as? FilmPlaybackError) ?? FilmPlaybackError.connection
+            do {
+                if directOfferMissing {
+                    page = try await GermanFilmCatalog.shared.resolveAlternative(for: title)
+                } else {
+                    page = try await GermanFilmCatalog.shared.resolveForPlayback(title, cached: resolved)
                 }
+            } catch {
+                try Task.checkCancellation()
+                #if os(iOS)
+                if let searchURL = KinoXFilmSearch.request(for: title) {
+                    PlayerPresenter.shared.presentMovieLookup(title: title, searchURL: searchURL, saved: saved)
+                    return
+                }
+                #endif
+                CatalogAvailabilityStore.shared.set(id: title.id, state: .unavailable)
+                throw (error as? FilmPlaybackError) ?? FilmPlaybackError.connection
             }
             try Task.checkCancellation()
             #if os(iOS)
-            PlayerPresenter.shared.presentFilmPortal(page, saved: saved)
+            if page.audioLanguage == "en", let url = KinoXFilmSearch.request(for: page.historyTitle) {
+                PlayerPresenter.shared.presentMovieLookup(title: page.historyTitle, searchURL: url, saved: saved,
+                                                         englishBackup: page)
+            } else {
+                PlayerPresenter.shared.presentFilmPortal(page, saved: saved)
+            }
             #elseif os(macOS)
             NSWorkspace.shared.open(page.playerURL)
             #endif

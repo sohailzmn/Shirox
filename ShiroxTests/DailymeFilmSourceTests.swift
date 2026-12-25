@@ -50,6 +50,22 @@ final class DailymeFilmSourceTests: XCTestCase {
         XCTAssertEqual(result.title.durationMinutes, 105)
         XCTAssertEqual(result.title.synopsis, "Inhalt")
         XCTAssertEqual(result.title.year, "2015")
+        XCTAssertEqual(result.audioLanguage, "de")
+        XCTAssertEqual(result.title.filmAudio, "de")
+    }
+
+    func testGermanPriorityAndExplicitEnglishFallback() throws {
+        let both = page.replacingOccurrences(of: #"["de-DE","en"]"#, with: #"["en","de-AT"]"#)
+        XCTAssertEqual(try parse(both).audioLanguage, "de")
+        let english = page.replacingOccurrences(of: #"["de-DE","en"]"#, with: #""en-GB""#)
+        XCTAssertEqual(try parse(english).audioLanguage, "en")
+        XCTAssertEqual(try parse(english).title.filmAudio, "en")
+        let conflict = english.replacingOccurrences(of: #""name":"Beispiel""#, with: #""name":"Beispiel","inLanguage":"de""#)
+        XCTAssertThrowsError(try parse(conflict))
+        let absent = page.replacingOccurrences(of: #","inLanguage":["de-DE","en"]"#, with: "")
+        XCTAssertNil(try parse(absent).title.filmAudio)
+        XCTAssertThrowsError(try parse(english.replacingOccurrences(of: "en-GB", with: "unknown")))
+        XCTAssertThrowsError(try parse(english.replacingOccurrences(of: "true", with: "false")))
     }
 
     func testRejectsForeignUnrelatedAndRestrictedPages() {
@@ -64,6 +80,6 @@ final class DailymeFilmSourceTests: XCTestCase {
         }
         XCTAssertThrowsError(try parse(page.replacingOccurrences(of: "Movie", with: "TVEpisode")))
         XCTAssertThrowsError(try parse(page.replacingOccurrences(of: "true", with: "false")))
-        XCTAssertThrowsError(try parse(page.replacingOccurrences(of: "de-DE", with: "fr")))
+        XCTAssertThrowsError(try parse(page.replacingOccurrences(of: #"["de-DE","en"]"#, with: #"["fr","it"]"#)))
     }
 }

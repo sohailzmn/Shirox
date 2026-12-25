@@ -147,7 +147,7 @@ struct CatalogShelf: View {
 private extension CatalogTitle {
     var listingOnly: Bool { kind == .movie && filmChannel == JustWatchFilmSource.listingChannel }
     var filmInfo: String {
-        [filmChannel, year, durationMinutes.map { "\($0) Min." }].compactMap { $0 }.joined(separator: " · ")
+        [filmChannel, filmAudio == "en" ? "Englisch" : nil, year, durationMinutes.map { "\($0) Min." }].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -316,7 +316,7 @@ struct CatalogDetailScreen: View {
                         if let item = savedItem, item.totalSeconds > 0 {
                             EpisodeProgressIndicator(record: EpisodePlaybackProgress(item))
                         }
-                        Label("Deutsch · Automatische Quellenwahl", systemImage: "speaker.wave.2")
+                        Label("Deutsch bevorzugt · sonst Englisch", systemImage: "speaker.wave.2")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Button { watchlist.toggle(displayedTitle) } label: {

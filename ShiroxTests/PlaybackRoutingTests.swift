@@ -496,15 +496,22 @@ final class PlaybackRoutingTests: XCTestCase {
                 pause(){ this.paused=true; },async play(){ this.paused=false; this.currentTime=1; }};
             const document = { querySelectorAll: selector => selector === "video" ? [v] : [] };
             const status = await (async () => {
-                \(FilmPlaybackScripts.startGermanVideo)
+                \(FilmPlaybackScripts.startMovie)
             })();
             return [status, v.audioTracks.find(t => t.enabled)?.language || "-", v.paused ? "paused" : "started"];
             """
-        for (seconds, languages, expected) in [(9120, ["en","de"], ["playing","de","started"]),
-                                               (9120, ["en"], ["foreign","-","paused"]),
-                                               (120, ["de"], ["waiting","-","paused"])] {
+        let cases: [(Int, [String], Bool, [String])] = [
+            (9120, ["en","de"], false, ["de","de","started"]),
+            (9120, ["de","en"], true, ["de","de","started"]),
+            (9120, ["en"], true, ["defer-en","-","paused"]),
+            (9120, ["en-US"], false, ["en","en-US","started"]),
+            (9120, ["fr"], false, ["foreign","-","paused"]),
+            (120, ["de"], false, ["waiting","-","paused"])
+        ]
+        for (seconds, languages, deferEnglish, expected) in cases {
             let result = try await browser.callAsyncJavaScript(fixture,
-                arguments: ["seconds": seconds, "languages": languages, "expected": 9120], in: nil, in: .defaultClient)
+                arguments: ["seconds": seconds, "languages": languages, "expected": 9120, "deferEnglish": deferEnglish],
+                in: nil, in: .defaultClient)
             XCTAssertEqual(result as? [String], expected)
         }
     }

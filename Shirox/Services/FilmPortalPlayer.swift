@@ -7,9 +7,11 @@ struct FilmPortalPlayer: View {
     let page: FilmPortalPage
     let saved: ContinueWatchingItem?
     let close: () -> Void
-    var onMissingVideo: (() -> Void)? = nil
+    var deferEnglish = false
+    var onMissingVideo: ((FilmLookupIssue) -> Void)? = nil
     @State private var failure: String?
     @State private var loading = true
+    @State private var language: String?
     @State private var attempt = UUID()
 
     var body: some View {
@@ -20,7 +22,8 @@ struct FilmPortalPlayer: View {
                 }.accessibilityLabel("Film schließen")
                 VStack(alignment: .leading, spacing: 2) {
                     Text(page.title.name).font(.headline).lineLimit(1)
-                    Text(page.title.filmChannel ?? "Film").font(.caption).foregroundStyle(.secondary)
+                    Text([page.title.filmChannel ?? "Film", language.map { $0 == "en" ? "Englisch" : "Deutsch" }]
+                        .compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 if loading { ProgressView().tint(.white) }
@@ -44,11 +47,12 @@ struct FilmPortalPlayer: View {
                 Spacer()
             } else {
                 ZStack {
-                    PortalWebView(page: page, saved: saved, loading: $loading, failure: $failure, onMissingVideo: onMissingVideo)
+                    PortalWebView(page: page, saved: saved, loading: $loading, failure: $failure,
+                                  language: $language, deferEnglish: deferEnglish, onMissingVideo: onMissingVideo)
                         .id(attempt)
                     if page.isKinoX && loading {
                         Color.black
-                        ProgressView("Deutsche Tonspur wird geprüft …").tint(.white)
+                        ProgressView("Tonspur wird geprüft …").tint(.white)
                     }
                 }
             }
@@ -57,6 +61,7 @@ struct FilmPortalPlayer: View {
 
     private func retry() {
         failure = nil
+        language = nil
         loading = true
         attempt = UUID()
     }
@@ -67,7 +72,9 @@ private struct PortalWebView: UIViewRepresentable {
     let saved: ContinueWatchingItem?
     @Binding var loading: Bool
     @Binding var failure: String?
-    let onMissingVideo: (() -> Void)?
+    @Binding var language: String?
+    let deferEnglish: Bool
+    let onMissingVideo: ((FilmLookupIssue) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -138,12 +145,12 @@ private struct PortalWebView: UIViewRepresentable {
             }
         }
 
-        private func noVideo() {
+        private func noVideo(_ issue: FilmLookupIssue = .missing) {
             guard active, owner.loading else { return }
             stop()
-            if let advance = owner.onMissingVideo { advance(); return }
+            if let advance = owner.onMissingVideo { advance(issue); return }
             owner.loading = false
-            owner.failure = "Kein direkt abspielbarer Hauptfilm mit deutscher Tonspur gefunden."
+            owner.failure = "Kein Hauptfilm mit deutscher oder englischer Tonspur gefunden."
             CatalogAvailabilityStore.shared.set(id: owner.page.historyTitle.id, state: .unavailable)
         }
 
@@ -162,10 +169,7 @@ private struct PortalWebView: UIViewRepresentable {
                 decisionHandler(.allow)
             } else {
                 decisionHandler(.cancel)
-                stop()
-                owner.loading = false
-                owner.failure = status == 401 || status == 403
-                    ? "KinoX hat den Zugriff auf diesen Film abgelehnt." : "Die Filmseite ist gerade nicht erreichbar."
+                noVideo(status == 401 || status == 403 ? .denied : .missing)
             }
         }
 
@@ -192,19 +196,21 @@ private struct PortalWebView: UIViewRepresentable {
         private func observe(_ web: WKWebView) async {
             guard let url = web.url, owner.page.accepts(url) else { return }
             if owner.page.isKinoX && needsPlay {
-                // Only a public HTML video with verifiable German audio is eligible.
+                // Only a public HTML video with a supported audio track is eligible.
                 // No capture of media URLs or navigation into third-party frames.
                 let duration = (owner.page.historyTitle.durationMinutes ?? 0) * 60
-                let status = try? await web.callAsyncJavaScript(FilmPlaybackScripts.startGermanVideo,
-                    arguments: ["expected": duration], in: nil, in: .defaultClient) as? String
+                let status = try? await web.callAsyncJavaScript(FilmPlaybackScripts.startMovie,
+                    arguments: ["expected": duration, "deferEnglish": owner.deferEnglish], in: nil, in: .defaultClient) as? String
                 guard !Task.isCancelled, active, web.url == url else { return }
                 playChecks += 1
-                if status == "playing" {
+                if status == "de" || status == "en" {
+                    owner.language = status
                     needsPlay = false
                     deadline?.cancel()
                     owner.loading = false
                 } else {
-                    if status == "foreign" || playChecks >= 8 { noVideo() }
+                    if status == "defer-en" { noVideo(.englishOnly) }
+                    else if status == "foreign" || playChecks >= 8 { noVideo() }
                     return
                 }
             } else if needsPlay {
@@ -253,7 +259,19 @@ private struct PortalWebView: UIViewRepresentable {
                 """
             guard let values = try? await web.evaluateJavaScript(script) as? [Double],
                   values.count == 2, !Task.isCancelled, active, web.url == url,
-                  let record = owner.page.progress(id: id, seconds: values[0], duration: values[1]) else { return }
+                  var record = owner.page.progress(id: id, seconds: values[0], duration: values[1]) else { return }
+            if owner.language == nil {
+                let audio = try? await web.callAsyncJavaScript(FilmPlaybackScripts.selectFeatureAudio,
+                    arguments: ["seconds": values[1]], in: nil, in: .defaultClient) as? String
+                guard !Task.isCancelled, active, web.url == url else { return }
+                if audio == "foreign" {
+                    stop()
+                    owner.failure = "Dieser Film hat weder deutschen noch englischen Ton."
+                    return
+                }
+                owner.language = (audio == "de" || audio == "en") ? audio : owner.page.audioLanguage
+            }
+            record.audioLanguage = owner.language ?? owner.page.audioLanguage
             if let resume = position {
                 if values[0] < 12, resume > values[0] + 5, resume < values[1] {
                     let seek = """
@@ -289,12 +307,9 @@ private struct PortalWebView: UIViewRepresentable {
 
         private func failed(_ error: Error?) {
             guard active, (error as NSError?)?.code != NSURLErrorCancelled else { return }
+            if owner.page.isKinoX && owner.loading { noVideo(); return }
             stop()
             owner.loading = false
-            if owner.page.isKinoX {
-                owner.failure = "Die Filmseite konnte nicht geladen werden."
-                return
-            }
             owner.failure = "Der Filmplayer konnte nicht geladen werden. Du kannst es erneut versuchen oder den Film beim Anbieter öffnen."
         }
     }
@@ -307,7 +322,39 @@ enum FilmPlaybackScripts {
             .slice(0, 500).map(a => [a.innerText.trim(), a.href])
         """
 
-    static let startGermanVideo = #"""
+    /// Runs on the selected feature only, never on a preview or an ad.
+    private static let chooseAudio = #"""
+        function chooseAudio(video, deferEnglish) {
+            const code = value => {
+                const tag = (value || "").trim().toLowerCase();
+                if (/^(de(?:[-_][a-z]+)?|ger|deu|deutsch|german)$/.test(tag)) return "de";
+                if (/^(en(?:[-_][a-z]+)?|eng|english|englisch)$/.test(tag)) return "en";
+                return !tag || tag === "und" ? "" : "foreign";
+            };
+            const tracks = Array.from(video.audioTracks || []);
+            const language = t => code(t.language) || code(t.label);
+            const match = tracks.find(t => language(t) === "de") || tracks.find(t => language(t) === "en");
+            const declared = video.getAttribute("data-audio-language") || video.getAttribute("lang");
+            const audio = match ? language(match) : tracks.some(t => code(t.language)) ? "foreign" : code(declared);
+            if (audio === "foreign") { video.pause(); return "foreign"; }
+            if (audio === "en" && deferEnglish) { video.pause(); return "defer-en"; }
+            if (match) {
+                for (const t of tracks) t.enabled = t === match;
+                if (!match.enabled) return "";
+            } else if (tracks.length > 1) { return ""; }
+            return audio;
+        }
+        """#
+
+    static let selectFeatureAudio = chooseAudio + """
+
+        const video = Array.from(document.querySelectorAll("video")).find(v =>
+            v.duration === seconds && !v.paused && v.readyState >= 2 && v.currentTime > 0);
+        return video ? chooseAudio(video, false) : "";
+        """
+
+    static let startMovie = chooseAudio + #"""
+
         const blocked = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]'))
             .some(el => el.getClientRects().length > 0);
         if (blocked) return "waiting";
@@ -316,21 +363,9 @@ enum FilmPlaybackScripts {
             v.duration >= 2700 && v.duration <= 21600 && (!expected || Math.abs(v.duration - expected) <= 360));
         if (videos.length !== 1) return "waiting";
         const video = videos[0];
-        const de = value => /^(de(?:[-_][a-z]+)?|ger|deu|deutsch|german)$/i.test((value || "").trim());
-        const tracks = Array.from(video.audioTracks || []);
-        const track = tracks.find(t => de(t.language) ||
-            ((!t.language || t.language === "und") && de(t.label)));
-        if (track) {
-            for (const t of tracks) t.enabled = t === track;
-            if (!track.enabled) return "waiting";
-        } else {
-            const declared = video.getAttribute("data-audio-language") || video.getAttribute("lang");
-            if (tracks.some(t => !!t.language && t.language !== "und") || (declared && !de(declared))) {
-                video.pause();
-                return "foreign";
-            }
-            if (!de(declared) || tracks.length > 1) { video.pause(); return "waiting"; }
-        }
+        const audio = chooseAudio(video, deferEnglish);
+        if (!audio) { video.pause(); return "waiting"; }
+        if (audio !== "de" && audio !== "en") return audio;
         video.controls = true;
         video.playsInline = true;
         video.muted = false;
@@ -339,7 +374,7 @@ enum FilmPlaybackScripts {
         }
         if (video.paused || video.readyState < 2 || video.currentTime <= 0) return "waiting";
         video.scrollIntoView({block:"center"});
-        return "playing";
+        return audio;
         """#
 }
 /// One Play action starts the public title lookup. The catalogue itself never
@@ -348,6 +383,7 @@ struct MovieLookupPlayer: View {
     let title: CatalogTitle
     let searchURL: URL
     let saved: ContinueWatchingItem?
+    let englishBackup: FilmPortalPage?
     let close: () -> Void
     @State private var choices: [FilmPortalPage] = []
     @State private var failure: String?
@@ -355,9 +391,9 @@ struct MovieLookupPlayer: View {
 
     var body: some View {
         if let page = choices.first {
-            FilmPortalPlayer(page: page, saved: saved, close: close, onMissingVideo: choices.count > 1 ? {
-                choices.removeFirst()
-            } : nil).id(page.playerURL)
+            FilmPortalPlayer(page: page, saved: saved, close: close,
+                deferEnglish: choices.count > 1, onMissingVideo: advance)
+                .id(page.playerURL)
         } else {
             ZStack {
                 Color.black.ignoresSafeArea()
@@ -365,12 +401,15 @@ struct MovieLookupPlayer: View {
                     MovieLookupBrowser(searchURL: searchURL) { result in
                         switch result {
                         case .success(let rows):
-                            choices = KinoXFilmSearch.candidates(rows, for: title)
-                            if choices.isEmpty { failure = "Keine passende deutsche Fassung für diesen Film gefunden." }
+                            choices = KinoXFilmSearch.candidates(rows, for: title) + [englishBackup].compactMap { $0 }
+                            if choices.isEmpty { failure = "Keine passende Fassung auf Deutsch oder Englisch gefunden." }
                         case .failure(let reason):
-                            failure = reason == .restricted
-                                ? "KinoX hat den Zugriff abgelehnt. Keine andere deutsche Fassung gefunden."
-                                : "Die Filmquelle ist gerade nicht erreichbar."
+                            if let englishBackup { choices = [englishBackup] }
+                            else {
+                                failure = reason == .restricted
+                                    ? "KinoX hat den Zugriff abgelehnt. Keine andere passende Fassung gefunden."
+                                    : "Die Filmquelle ist gerade nicht erreichbar."
+                            }
                         }
                         if failure != nil { CatalogAvailabilityStore.shared.set(id: title.id, state: .unavailable) }
                     }
@@ -395,13 +434,24 @@ struct MovieLookupPlayer: View {
                         }.buttonStyle(.borderedProminent)
                     } else {
                         ProgressView().tint(.white)
-                        Text("Deutsche Fassung wird geprüft …").foregroundStyle(.secondary)
+                        Text("Deutsch und Englisch werden geprüft …").foregroundStyle(.secondary)
                     }
                     Spacer()
                 }.padding().frame(maxWidth: .infinity, maxHeight: .infinity).background(.black)
             }.foregroundStyle(.white).preferredColorScheme(.dark)
         }
     }
+
+    private func advance(_ issue: FilmLookupIssue) {
+        guard let current = choices.first else { return }
+        choices = FilmPortalPage.remaining(after: issue, in: choices)
+        if choices.isEmpty {
+            failure = issue == .denied ? "KinoX hat den Zugriff auf diesen Film abgelehnt."
+                : "Kein Hauptfilm auf Deutsch oder Englisch gefunden."
+            CatalogAvailabilityStore.shared.set(id: current.historyTitle.id, state: .unavailable)
+        }
+    }
+
 }
 
 /// Read only visible public film titles from the normal results document.

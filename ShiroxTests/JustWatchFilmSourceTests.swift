@@ -113,6 +113,24 @@ final class JustWatchFilmSourceTests: XCTestCase {
         XCTAssertEqual(result.title.id, href)
         XCTAssertEqual(result.title.durationMinutes, 92)
         XCTAssertEqual(result.title.year, "2007")
+        XCTAssertEqual(result.audioLanguage, "de")
+        XCTAssertEqual(result.title.filmAudio, "de")
+    }
+
+    func testEnglishFallbackRequiresTheSameFreeOfferAndAudioMetadata() throws {
+        let english = offer.replacingOccurrences(of: "Deutsch, Englisch", with: "Englisch")
+        let action = metadata.replacingOccurrences(of: #""de","en""#, with: #""en-US""#)
+        let result = try parse(action + english)
+        XCTAssertEqual(result.audioLanguage, "en")
+        XCTAssertEqual(result.title.filmAudio, "en")
+        XCTAssertEqual(result.playerURL.absoluteString, href + "?package=jwt")
+        XCTAssertThrowsError(try parse(action.replacingOccurrences(of: "audioLanguage", with: "subtitleLanguage") + english))
+        XCTAssertThrowsError(try parse(action.replacingOccurrences(of: "en-US", with: "fr") + english))
+        XCTAssertThrowsError(try parse(action + english.replacingOccurrences(of: "Englisch", with: "Französisch")))
+        XCTAssertThrowsError(try parse(action + english.replacingOccurrences(of: "Kostenlos", with: "Kaufen")))
+        XCTAssertThrowsError(try parse(action + english.replacingOccurrences(of: "JustWatch TV Free", with: "Other")))
+        let reversed = metadata.replacingOccurrences(of: #""de","en""#, with: #""en","de""#)
+        XCTAssertEqual(try parse(reversed + offer).audioLanguage, "de")
     }
 
     func testNeverCombinesSeparateOffersOrAcceptsUnrelatedActions() {
@@ -164,6 +182,30 @@ final class JustWatchFilmSourceTests: XCTestCase {
                                 year: year, sourceHref: address, moduleID: GermanFilmCatalog.moduleID,
                                 filmChannel: "Netzkino", durationMinutes: minutes)
         return FilmPortalPage(title: film, playerURL: URL(string: address)!)
+    }
+
+    func testEnglishWaitsForGermanAndRemainsAvailableOnDenial() throws {
+        let pages = KinoXFilmSearch.candidates([
+            ["Avengers: Doomsday (2026)", "https://kinox.fans/11-beispiel-english.html"],
+            ["Avengers: Doomsday (2026)", "https://kinox.fans/22-beispiel.html"]
+        ], for: requestedFilm)
+        XCTAssertEqual(pages.count, 2)
+        guard pages.count == 2 else { return }
+        let queue = FilmPortalPage.remaining(after: .englishOnly, in: pages)
+        XCTAssertEqual(queue.map(\.title.id), [pages[1].title.id, pages[0].title.id])
+        let fallback = try XCTUnwrap(FilmPortalPage.remaining(after: .missing, in: queue).first)
+        XCTAssertEqual(fallback.audioLanguage, "en")
+        XCTAssertTrue(FilmPortalPage.remaining(after: .englishOnly, in: [fallback]).isEmpty)
+        let record = try XCTUnwrap(fallback.progress(id: UUID(), seconds: 100, duration: 9120))
+        XCTAssertEqual(record.audioLanguage, "en")
+        XCTAssertEqual(record.detailHref, requestedFilm.id)
+        XCTAssertEqual(GermanFilmCatalog.title(for: record)?.filmAudio, "en")
+        var backup = alternate()
+        backup.audioLanguage = "en"
+        XCTAssertEqual(FilmPortalPage.remaining(after: .denied, in: pages + [backup]).map(\.title.id), [backup.title.id])
+        XCTAssertEqual(GermanFilmCatalog.preferred(backup, pages[1]).audioLanguage, "de")
+        XCTAssertEqual(GermanFilmCatalog.preferred(pages[1], backup).audioLanguage, "de")
+        XCTAssertEqual(GermanFilmCatalog.preferred(backup, nil).audioLanguage, "en")
     }
 
     func testFallbackRequiresExactFilmYearAndUnambiguousEdition() {
@@ -220,7 +262,8 @@ final class JustWatchFilmSourceTests: XCTestCase {
         let page = try DailymeFilmSource.parsePage(fixture, title: listing)
         XCTAssertEqual(page.title.year, "2026")
         XCTAssertNotNil(GermanFilmCatalog.matchingAlternative(for: requestedFilm, pages: [page]))
-        let foreign = fixture.replacingOccurrences(of: #""inLanguage":"de""#, with: #""inLanguage":"en""#)
-        XCTAssertThrowsError(try DailymeFilmSource.parsePage(foreign, title: listing))
+        let english = fixture.replacingOccurrences(of: #""inLanguage":"de""#, with: #""inLanguage":"en""#)
+        XCTAssertEqual(try DailymeFilmSource.parsePage(english, title: listing).title.filmAudio, "en")
+        XCTAssertThrowsError(try DailymeFilmSource.parsePage(english.replacingOccurrences(of: #""en""#, with: #""fr""#), title: listing))
     }
 }

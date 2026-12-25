@@ -330,9 +330,11 @@ struct SearchView: View {
     @ViewBuilder
     private var filmSection: some View {
         if !vm.filmResults.isEmpty {
-            CatalogShelf(row: CatalogRow(id: "film-search", name: "Filme auf Deutsch", titles: vm.filmResults))
+            CatalogShelf(row: CatalogRow(id: "film-search",
+                name: vm.filmResults.contains(where: { $0.filmAudio == "en" }) ? "Filme auf Deutsch oder Englisch" : "Filme auf Deutsch",
+                titles: vm.filmResults))
         } else if vm.filmsLoading {
-            ProgressView("Filme auf Deutsch werden gesucht …")
+            ProgressView("Filme werden gesucht …")
                 .font(.caption)
                 .padding(.horizontal, 16)
         } else if let message = vm.filmError {
