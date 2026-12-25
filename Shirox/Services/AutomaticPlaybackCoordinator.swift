@@ -150,15 +150,27 @@ struct AutomaticPlaybackResult {
 final class AutomaticPlaybackCoordinator {
     static let shared = AutomaticPlaybackCoordinator()
 
-    func playFilm(_ title: CatalogTitle, saved: ContinueWatchingItem? = nil, resolved: FilmPortalPage? = nil) {
+    func playFilm(_ title: CatalogTitle, saved: ContinueWatchingItem? = nil, resolved: FilmPortalPage? = nil,
+                  directOfferMissing: Bool = false) {
         let operation: @MainActor () async throws -> Void = {
             let page: FilmPortalPage
-            if let resolved, resolved.title.id == title.id, resolved.accepts(resolved.playerURL) {
+            if let resolved, resolved.historyTitle.id == title.id, resolved.accepts(resolved.playerURL) {
                 page = resolved
             } else {
-                do { page = try await GermanFilmCatalog.shared.resolve(title) }
-                catch {
+                do {
+                    if directOfferMissing {
+                        page = try await GermanFilmCatalog.shared.resolveAlternative(for: title)
+                    } else {
+                        page = try await GermanFilmCatalog.shared.resolveForPlayback(title)
+                    }
+                } catch {
                     try Task.checkCancellation()
+                    #if os(iOS)
+                    if let searchURL = KinoXFilmSearch.request(for: title) {
+                        PlayerPresenter.shared.presentMovieLookup(title: title, searchURL: searchURL, saved: saved)
+                        return
+                    }
+                    #endif
                     CatalogAvailabilityStore.shared.set(id: title.id, state: .unavailable)
                     throw (error as? FilmPlaybackError) ?? FilmPlaybackError.connection
                 }

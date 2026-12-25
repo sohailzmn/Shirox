@@ -3,6 +3,7 @@ import AVFoundation
 #if os(iOS)
 import SwiftUI
 import UIKit
+import WebKit
 #endif
 @testable import Shirox
 
@@ -461,6 +462,53 @@ final class PlaybackRoutingTests: XCTestCase {
         }
     }
 
+    @MainActor func testAutomaticFilmStartUsesGermanTrackAndRejectsTrailerInWebKit() async throws {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        let browser = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+        defer { browser.stopLoading() }
+        let base = try XCTUnwrap(URL(string: "https://kinox.fans/"))
+        let html = """
+            <a href="/11-film.html">Avengers: Doomsday (2026)</a>
+            <a style="display:none" href="/22-film.html">Avengers: Doomsday (2026)</a>
+            <a href="/33-film.html">Doomsday (2008)</a>
+            <a href="https://example.org/11-film.html">Avengers: Doomsday (2026)</a>
+            """
+        browser.loadHTMLString(html, baseURL: base)
+        var rows: [[String]] = []
+        for _ in 0..<80 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+            if let visible = try? await browser.evaluateJavaScript(FilmPlaybackScripts.visibleTitles) as? [[String]],
+               !visible.isEmpty { rows = visible; break }
+        }
+        let href = "https://www.justwatch.com/de/Film/Avengers-The-Kang-Dynasty"
+        let movie = CatalogTitle(id: href, remoteID: 0, kind: .movie, name: "Avengers: Doomsday", year: "2026",
+                                 sourceHref: href, moduleID: GermanFilmCatalog.moduleID, filmChannel: "JustWatch")
+        let pages = KinoXFilmSearch.candidates(rows, for: movie)
+        XCTAssertEqual(pages.map(\.title.id), ["https://kinox.fans/11-film.html"])
+
+        // Simulate the video DOM only. No movie or third-party media is loaded.
+        let fixture = """
+            const v = { paused:true, duration:seconds, currentTime:0, readyState:3,
+                audioTracks:languages.map(language => ({language,enabled:false})),
+                getClientRects:()=>[1],getAttribute:()=>null,scrollIntoView:()=>{},
+                pause(){ this.paused=true; },async play(){ this.paused=false; this.currentTime=1; }};
+            const document = { querySelectorAll: selector => selector === "video" ? [v] : [] };
+            const status = await (async () => {
+                \(FilmPlaybackScripts.startGermanVideo)
+            })();
+            return [status, v.audioTracks.find(t => t.enabled)?.language || "-", v.paused ? "paused" : "started"];
+            """
+        for (seconds, languages, expected) in [(9120, ["en","de"], ["playing","de","started"]),
+                                               (9120, ["en"], ["foreign","-","paused"]),
+                                               (120, ["de"], ["waiting","-","paused"])] {
+            let result = try await browser.callAsyncJavaScript(fixture,
+                arguments: ["seconds": seconds, "languages": languages, "expected": 9120], in: nil, in: .defaultClient)
+            XCTAssertEqual(result as? [String], expected)
+        }
+    }
+
     @MainActor func testGermanFilmDetailSnapshot() async throws {
         let title = CatalogTitle(id: "preview", remoteID: 0, kind: .movie, name: "Der letzte Sommertag",
             synopsis: "Zwei Freunde treffen sich nach vielen Jahren an einem kleinen See wieder.",
@@ -471,7 +519,7 @@ final class PlaybackRoutingTests: XCTestCase {
 
     @MainActor func testMovieListingSnapshots() async throws {
         let listing = CatalogTitle(id: "fixture-listing", remoteID: 0, kind: .movie, name: "Avengers: Doomsday",
-            synopsis: "Vorschau der Filmseite mit einer deutschen Beschreibung und einer externen Suche.",
+            synopsis: "Vorschau der Filmseite mit einer deutschen Beschreibung und automatischer Quellenwahl.",
             year: "2026", sourceHref: "fixture-listing", moduleID: GermanFilmCatalog.moduleID,
             filmChannel: JustWatchFilmSource.listingChannel, durationMinutes: 152)
         for width in [390, 1024] {

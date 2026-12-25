@@ -181,13 +181,10 @@ struct SearchView: View {
         } else if vm.isLoading {
             loadingView
         } else if !vm.hasResults && !vm.query.isEmpty {
-            VStack(spacing: 16) {
-                if let err = vm.errorMessage ?? vm.catalogError {
-                    emptyStateView(icon: "exclamationmark.triangle", title: "Suche unvollständig", subtitle: err)
-                } else {
-                    ContentUnavailableView.search(text: vm.query)
-                }
-                FilmWebSearchButton(query: vm.query).padding(.horizontal).padding(.bottom)
+            if let err = vm.errorMessage ?? vm.catalogError {
+                emptyStateView(icon: "exclamationmark.triangle", title: "Suche unvollständig", subtitle: err)
+            } else {
+                ContentUnavailableView.search(text: vm.query)
             }
         } else {
             resultsView
@@ -355,9 +352,8 @@ struct SearchView: View {
             LazyVStack(alignment: .leading, spacing: 18) {
                 filmSection
                 if !vm.filmListings.isEmpty {
-                    CatalogShelf(row: CatalogRow(id: "film-listings", name: "Filmkatalog · Zum Vormerken", titles: vm.filmListings))
+                    CatalogShelf(row: CatalogRow(id: "film-listings", name: "Weitere Filme", titles: vm.filmListings))
                 }
-                FilmWebSearchButton(query: vm.query).padding(.horizontal, 16)
                 if !vm.catalogResults.isEmpty {
                     Text("Serien").font(.title3.bold()).padding(.horizontal, 16)
                     LazyVGrid(columns: columns, spacing: 12) {

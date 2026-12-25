@@ -57,6 +57,8 @@ struct ContinueWatchingItem: Identifiable, Codable, Hashable {
     var audioLanguage: String? = nil
     var subtitleLanguage: String? = nil
     var isHardsub: Bool? = nil
+    /// Old records can still resume by their exact URL without guessing a remake.
+    var filmYear: String? = nil
     var isPlaceholder: Bool { streamUrl.isEmpty && (sourceReferenceOnly != true || totalSeconds == 0) }
 }
 

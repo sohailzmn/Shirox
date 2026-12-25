@@ -125,4 +125,102 @@ final class JustWatchFilmSourceTests: XCTestCase {
         XCTAssertThrowsError(try parse(metadata.replacingOccurrences(of: "Beispiel", with: "Anderer") + offer))
         XCTAssertThrowsError(try parse(metadata.replacingOccurrences(of: #""de","en""#, with: #""en""#) + offer))
     }
+
+    private var requestedFilm: CatalogTitle {
+        CatalogTitle(id: href, remoteID: 0, kind: .movie, name: "Avengers: Doomsday",
+                     year: "2026", sourceHref: href, moduleID: GermanFilmCatalog.moduleID,
+                     filmChannel: JustWatchFilmSource.listingChannel, durationMinutes: 152)
+    }
+
+    func testDoomsdayAutomaticLookupMatchesFilmAndYearOnly() throws {
+        let target = "https://kinox.fans/1234-beispiel-film.html"
+        let pages = KinoXFilmSearch.candidates([
+            ["Doomsday (2008)", target],
+            ["Avengers: Doomsday World Premiere (2026)", target],
+            ["Avengers: Doomsday (2025)", target],
+            ["Avengers: Doomsday (2026)", "https://kinox.fans/1-trailer.html"],
+            ["Avengers: Doomsday (2026)", "https://kinox.fans.example.org/1-beispiel.html"],
+            ["Avengers: Doomsday (2026)", target],
+            ["Avengers: Doomsday (2026)", target]
+        ], for: requestedFilm)
+        XCTAssertEqual(pages.count, 1)
+        let page = try XCTUnwrap(pages.first)
+        XCTAssertTrue(page.accepts(page.playerURL))
+        XCTAssertFalse(page.accepts(try XCTUnwrap(KinoXFilmSearch.request(for: requestedFilm))))
+        XCTAssertFalse(page.accepts(try XCTUnwrap(URL(string: target + "?redirect=1"))))
+        XCTAssertEqual(page.playerURL.absoluteString, target)
+        XCTAssertEqual(page.historyTitle.id, requestedFilm.id)
+        XCTAssertNil(page.progress(id: UUID(), seconds: 1, duration: 45))
+        var noYear = requestedFilm
+        noYear.year = nil
+        XCTAssertNil(KinoXFilmSearch.request(for: noYear))
+        XCTAssertNil(KinoXFilmSearch.request(for: page.title))
+    }
+
+    private func alternate(_ name: String = "Avengers Doomsday", year: String? = "2026",
+                           minutes: Int = 150, slug: String = "beispiel") -> FilmPortalPage {
+        let address = "https://www.netzkino.de/details/" + slug
+        let film = CatalogTitle(id: address, remoteID: 0, kind: .movie, name: name,
+                                year: year, sourceHref: address, moduleID: GermanFilmCatalog.moduleID,
+                                filmChannel: "Netzkino", durationMinutes: minutes)
+        return FilmPortalPage(title: film, playerURL: URL(string: address)!)
+    }
+
+    func testFallbackRequiresExactFilmYearAndUnambiguousEdition() {
+        for page in [alternate("Doomsday"), alternate("Avengers: Doomsday World Premiere"),
+                     alternate("Avengers: Doomsday Trailer"), alternate(year: "2008"), alternate(year: nil),
+                     alternate(minutes: 141), alternate(minutes: 3)] {
+            XCTAssertNil(GermanFilmCatalog.matchingAlternative(for: requestedFilm, pages: [page]))
+        }
+        XCTAssertNil(GermanFilmCatalog.matchingAlternative(for: requestedFilm, pages: [alternate(), alternate(slug: "other")]))
+        var noYear = requestedFilm
+        noYear.year = nil
+        XCTAssertNil(GermanFilmCatalog.matchingAlternative(for: noYear, pages: [alternate()]))
+        let wrongPage = FilmPortalPage(title: alternate().title, playerURL: alternate(slug: "different").playerURL)
+        XCTAssertNil(GermanFilmCatalog.matchingAlternative(for: requestedFilm, pages: [wrongPage]))
+        var fake = alternate().title
+        fake.filmChannel = "dailyme"
+        let mislabeled = FilmPortalPage(title: fake, playerURL: alternate().playerURL)
+        XCTAssertNil(GermanFilmCatalog.matchingAlternative(for: requestedFilm, pages: [mislabeled]))
+    }
+
+    func testProviderSwitchRetainsRequestedIdentityAndYearForResume() throws {
+        let page = try XCTUnwrap(GermanFilmCatalog.matchingAlternative(for: requestedFilm,
+            pages: [alternate(year: "2008", slug: "older"), alternate(), alternate()]))
+        XCTAssertEqual(page.historyTitle.id, href)
+        XCTAssertEqual(page.title.id, alternate().title.id)
+        XCTAssertTrue(page.accepts(page.playerURL))
+        XCTAssertFalse(page.accepts(URL(string: href)!))
+        var saved = try XCTUnwrap(page.progress(id: UUID(), seconds: 600, duration: 9_000))
+        XCTAssertEqual(saved.mediaTitle, requestedFilm.name)
+        XCTAssertEqual(saved.streamTitle, "Netzkino")
+        XCTAssertEqual(saved.detailHref, href)
+        XCTAssertEqual(saved.episodeHref, href)
+        XCTAssertEqual(GermanFilmCatalog.title(for: saved)?.year, "2026")
+        XCTAssertNotNil(page.position(saved))
+        XCTAssertNil(alternate().position(saved))
+        saved.filmYear = "2008"
+        XCTAssertNil(page.position(saved))
+        saved.filmYear = nil
+        XCTAssertNotNil(page.position(saved))
+    }
+
+    func testDailymeYearIsVerifiedOnTheActualMoviePage() throws {
+        let url = "https://www.dailyme.de/content/show/123-beispiel/"
+        let listing = CatalogTitle(id: url, remoteID: 0, kind: .movie, name: "Avengers Doomsday",
+                                  sourceHref: url, moduleID: GermanFilmCatalog.moduleID, filmChannel: "dailyme")
+        let fixture = """
+        <script type="application/ld+json">
+        {"@graph":[{"@type":"Movie","@id":"\(url)#film","name":"Avengers Doomsday","duration":"PT2H32M0S",
+            "copyrightYear":2026,"isAccessibleForFree":true,"inLanguage":"de"},
+            {"@type":"VideoObject","@id":"\(url)#video","isAccessibleForFree":true,
+             "embedUrl":"https://www.dailyme.de/content/player/123-beispiel/555-beispiel/"}]}
+        </script>
+        """
+        let page = try DailymeFilmSource.parsePage(fixture, title: listing)
+        XCTAssertEqual(page.title.year, "2026")
+        XCTAssertNotNil(GermanFilmCatalog.matchingAlternative(for: requestedFilm, pages: [page]))
+        let foreign = fixture.replacingOccurrences(of: #""inLanguage":"de""#, with: #""inLanguage":"en""#)
+        XCTAssertThrowsError(try DailymeFilmSource.parsePage(foreign, title: listing))
+    }
 }

@@ -171,7 +171,8 @@ final class DailymeFilmSource {
                                   poster: title.poster ?? image(movie["image"] as? String),
                                   backdrop: image(movie["image"] as? String) ?? title.backdrop,
                                   synopsis: movie["description"] as? String ?? title.synopsis,
-                                  year: movie["copyrightYear"] as? String ?? title.year,
+                                  year: movie["copyrightYear"] as? String
+                                    ?? (movie["copyrightYear"] as? Int).map(String.init) ?? title.year,
                                   sourceHref: href, moduleID: GermanFilmCatalog.moduleID, filmChannel: "dailyme")
         if let duration = movie["duration"] as? String {
             func component(_ unit: String) -> Int { captures("([0-9]+)" + unit, in: duration).first.flatMap(Int.init) ?? 0 }

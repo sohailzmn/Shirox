@@ -132,6 +132,16 @@ final class PlayerPresenter: ObservableObject {
         top.present(hosting, animated: false)
     }
 
+    func presentMovieLookup(title: CatalogTitle, searchURL: URL, saved: ContinueWatchingItem?) {
+        guard let skeleton = loadingPlayerVC, playerVC === skeleton else { return }
+        loadingPlayerVC = nil
+        skeleton.rootView = AnyView(MovieLookupPlayer(title: title, searchURL: searchURL, saved: saved) { [weak self] in
+            self?.dismissPlayer()
+        })
+        orientationLock = .allButUpsideDown
+        UIView.performWithoutAnimation { refreshSupportedOrientations() }
+    }
+
     func presentFilmPortal(_ page: FilmPortalPage, saved: ContinueWatchingItem?) {
         guard let skeleton = loadingPlayerVC, playerVC === skeleton else { return }
         loadingPlayerVC = nil
@@ -1061,7 +1071,7 @@ private struct ShiroxInstantPlaybackScreen: View {
                         }
                     } else {
                         ProgressView().tint(.white)
-                        Text(state.provider)
+                        Text(isFilm ? "Deutsche Filmquellen werden geprüft …" : state.provider)
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.65))
                             .lineLimit(1)
