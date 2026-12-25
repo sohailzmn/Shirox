@@ -34,6 +34,21 @@ final class PlaybackRoutingTests: XCTestCase {
         XCTAssertEqual(result.map(\.id), ["dm", "nk", "two"])
     }
 
+    func testFreeFilmPageDoesNotAcceptAnotherPackageOrMovie() throws {
+        let href = "https://www.justwatch.com/de/Film/Twixt-Virginias-Geheimnis"
+        let title = CatalogTitle(id: href, remoteID: 0, kind: .movie, name: "Twixt",
+                                 sourceHref: href, moduleID: GermanFilmCatalog.moduleID,
+                                 filmChannel: "JustWatch TV Free", durationMinutes: 88)
+        let page = FilmPortalPage(title: title, playerURL: try XCTUnwrap(URL(string: href + "?package=jwt")))
+        XCTAssertTrue(page.accepts(page.playerURL))
+        XCTAssertTrue(page.accepts(try XCTUnwrap(URL(string: href))))
+        XCTAssertFalse(page.accepts(try XCTUnwrap(URL(string: href + "?package=plus"))))
+        XCTAssertFalse(page.accepts(try XCTUnwrap(URL(string: href + "-2"))))
+        let item = try XCTUnwrap(page.progress(id: UUID(), seconds: 456, duration: 5295))
+        XCTAssertEqual(GermanFilmCatalog.title(for: item)?.filmChannel, "JustWatch TV Free")
+        XCTAssertEqual(page.position(item), 456)
+    }
+
     func testFilmPortalNeverRecordsTrailersOrAnotherMovie() throws {
         let href = "https://www.dailyme.de/content/show/123-beispiel/"
         let player = try XCTUnwrap(URL(string: "https://www.dailyme.de/content/player/123-beispiel/456-beispiel"))

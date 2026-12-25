@@ -116,10 +116,8 @@ private struct PortalWebView: UIViewRepresentable {
             owner.loading = false
             monitor?.cancel()
             guard let url = webView.url, owner.page.accepts(url) else { return }
-            let availability = CatalogAvailabilityStore.shared
-            if availability.state(owner.page.title.id) != .played {
-                availability.set(id: owner.page.title.id, state: .reachable)
-            }
+            // A loaded website may still be showing a disabled player or an
+            // error page. Only the running feature below confirms playback.
             monitor = Task { [weak self, weak webView] in
                 while !Task.isCancelled {
                     guard let self, let webView, self.active else { return }
@@ -140,10 +138,22 @@ private struct PortalWebView: UIViewRepresentable {
                 // enabled, unobscured play control. Consent stays with the user.
                 let start = """
                     (() => {
-                        if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return false;
+                        if ([...document.querySelectorAll('[role="dialog"], [aria-modal="true"]')]
+                            .some(el => el.getClientRects().length > 0)) return false;
                         if ([...document.querySelectorAll('video')].some(v => !v.paused)) return true;
-                        const targets = document.querySelectorAll(
-                            'main [role="button"][aria-label="Jetzt abspielen"], main button[aria-label="Jetzt abspielen"], img[alt="Play"]');
+                        const host = location.hostname;
+                        let targets = [];
+                        if (host === 'www.justwatch.com') {
+                            // The Plus trial can have the same label. Only the
+                            // dedicated free film hero can start automatically.
+                            targets = Array.from(document.querySelectorAll('.avod-hero__play-button .jwt-play'))
+                                .filter(el => el.querySelector('img[alt="JustWatch TV Free"]') &&
+                                    el.innerText.trim() === 'Gratis streamen' && !el.closest('a, [clickouttype]'));
+                        } else if (host === 'www.netzkino.de') {
+                            targets = document.querySelectorAll('main [role="button"][aria-label="Jetzt abspielen"], main button[aria-label="Jetzt abspielen"]');
+                        } else if (host === 'www.dailyme.de') {
+                            targets = document.querySelectorAll('img[alt="Play"]');
+                        }
                         if (targets.length !== 1) return false;
                         const target = targets[0];
                         if (target.closest('[disabled], [aria-disabled="true"], [inert]')) return false;

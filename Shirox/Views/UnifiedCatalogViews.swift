@@ -37,6 +37,9 @@ struct UnifiedHomeSections: View {
     private var rows: [CatalogRow] {
         var rows = filter == "Filme" ? [] : sources.rows
         if filter == "Alle" || filter == "Filme" {
+            if !films.justWatchTitles.isEmpty {
+                rows.append(CatalogRow(id: "justwatch-free", name: "Kinofilme · JustWatch TV Free", titles: films.justWatchTitles))
+            }
             if !films.dailymeTitles.isEmpty {
                 rows.append(CatalogRow(id: "dailyme", name: "dailyme · Ganze Filme", titles: Array(films.dailymeTitles.prefix(24))))
             }
@@ -104,7 +107,7 @@ struct UnifiedHomeSections: View {
                         Button("Filme erneut laden") { Task { await films.load(force: true) } }
                     }.padding(.horizontal)
                 }
-                Text("Kostenlose Spielfilme mit Werbung · Netzkino und dailyme")
+                Text("Kostenlose Spielfilme mit Werbung · JustWatch TV Free, dailyme und Netzkino")
                     .font(.caption2).foregroundStyle(.secondary).padding(.horizontal)
             }
             if visibleRows.isEmpty, filter != "Filme", !sources.loading, !films.loading {

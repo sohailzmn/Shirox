@@ -20,6 +20,7 @@ enum FilmPlaybackError: LocalizedError {
 final class GermanFilmCatalog: ObservableObject {
     static let shared = GermanFilmCatalog()
     nonisolated static let moduleID = "shirox.de.filmportale"
+    @Published private(set) var justWatchTitles: [CatalogTitle] = []
     @Published private(set) var netzkinoTitles: [CatalogTitle] = []
     @Published private(set) var dailymeTitles: [CatalogTitle] = []
     @Published private(set) var loading = false
@@ -31,9 +32,11 @@ final class GermanFilmCatalog: ObservableObject {
         loading = true
         error = nil
         defer { loading = false }
+        async let justWatch = refreshJustWatch()
         async let netzkino = refreshNetzkino()
         async let dailyme = refreshDailyme()
         var failed: [String] = []
+        if await !justWatch { failed.append("JustWatch TV Free") }
         if await !netzkino { failed.append("Netzkino") }
         if await !dailyme { failed.append("dailyme") }
         guard !Task.isCancelled else { return }
@@ -42,6 +45,12 @@ final class GermanFilmCatalog: ObservableObject {
             refreshed = nil
             error = "Filme von \(failed.joined(separator: " und ")) konnten nicht aktualisiert werden."
         }
+    }
+
+    private func refreshJustWatch() async -> Bool {
+        guard let titles = try? await JustWatchFilmSource.shared.films(query: nil), !titles.isEmpty, !Task.isCancelled else { return false }
+        justWatchTitles = titles
+        return true
     }
 
     private func refreshNetzkino() async -> Bool {
@@ -66,6 +75,7 @@ final class GermanFilmCatalog: ObservableObject {
         var found: [CatalogTitle] = []
         var incomplete = false
         await withTaskGroup(of: [CatalogTitle]?.self) { group in
+            group.addTask { try? await JustWatchFilmSource.shared.films(query: term) }
             group.addTask { try? await NetzkinoFilmSource.shared.films(query: term) }
             group.addTask { try? await DailymeFilmSource.shared.films(query: term) }
             for await batch in group {
@@ -85,16 +95,22 @@ final class GermanFilmCatalog: ObservableObject {
         var seen = Set<String>()
         let unique = items.filter { seen.insert($0.id).inserted }
         func exact(_ t: CatalogTitle) -> Bool { t.name.localizedCaseInsensitiveCompare(query) == .orderedSame }
-        let ranked = unique.filter { $0.filmChannel == "dailyme" } + unique.filter { $0.filmChannel != "dailyme" }
+        let ranked = unique.filter { $0.filmChannel == "JustWatch TV Free" }
+            + unique.filter { $0.filmChannel == "dailyme" }
+            + unique.filter { $0.filmChannel != "dailyme" && $0.filmChannel != "JustWatch TV Free" }
         return ranked.filter(exact) + ranked.filter { !exact($0) }
     }
 
     nonisolated static func title(for item: ContinueWatchingItem) -> CatalogTitle? {
-        guard item.moduleId == moduleID, let href = item.detailHref,
-              NetzkinoFilmSource.accepts(href) || DailymeFilmSource.accepts(href) else { return nil }
+        guard item.moduleId == moduleID, let href = item.detailHref else { return nil }
+        let channel: String
+        if JustWatchFilmSource.accepts(href) { channel = "JustWatch TV Free" }
+        else if NetzkinoFilmSource.accepts(href) { channel = "Netzkino" }
+        else if DailymeFilmSource.accepts(href) { channel = "dailyme" }
+        else { return nil }
         return CatalogTitle(id: href, remoteID: 0, kind: .movie, name: item.mediaTitle,
                             poster: item.imageUrl.isEmpty ? nil : item.imageUrl, backdrop: item.thumbnailUrl,
-                            sourceHref: href, moduleID: moduleID, filmChannel: NetzkinoFilmSource.accepts(href) ? "Netzkino" : "dailyme",
+                            sourceHref: href, moduleID: moduleID, filmChannel: channel,
                             durationMinutes: (1...86400).contains(item.totalSeconds)
                                 ? Int((item.totalSeconds / 60).rounded()) : nil)
     }
@@ -103,7 +119,9 @@ final class GermanFilmCatalog: ObservableObject {
         guard title.kind == .movie, title.moduleID == Self.moduleID,
               let href = title.sourceHref, href == title.id else { throw FilmPlaybackError.unavailable }
         let page: FilmPortalPage
-        if NetzkinoFilmSource.accepts(href) {
+        if JustWatchFilmSource.accepts(href) {
+            page = try await JustWatchFilmSource.shared.resolve(title)
+        } else if NetzkinoFilmSource.accepts(href) {
             page = try await NetzkinoFilmSource.shared.resolve(title)
         } else if DailymeFilmSource.accepts(href) {
             page = try await DailymeFilmSource.shared.resolve(title)
@@ -125,6 +143,9 @@ struct FilmPortalPage: Sendable {
         guard let href = title.sourceHref, let source = URL(string: href),
               url.scheme == "https", source.host == url.host, url.port == nil,
               url.user == nil, url.password == nil, !url.pathComponents.contains("..") else { return false }
+        if JustWatchFilmSource.accepts(href) {
+            return url.path == source.path && (url.query == nil || url.query == "package=jwt")
+        }
         if NetzkinoFilmSource.accepts(href) { return url.path == source.path }
         guard DailymeFilmSource.accepts(href) else { return false }
         let parts = url.pathComponents

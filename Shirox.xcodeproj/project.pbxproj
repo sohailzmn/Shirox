@@ -512,6 +512,7 @@
 		5EA50C4E170000000000000A /* PlaybackRoutingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EA50C4E1700000000000009 /* PlaybackRoutingTests.swift */; };
 		7AD95133D39645669359A356 /* DailymeFilmSourceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DECBB220A2F4AE296044FD5 /* DailymeFilmSourceTests.swift */; };
 		8917404A0FB24A589A4E06A9 /* NetzkinoFilmSourceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9805B1C396314FA69E04DBA7 /* NetzkinoFilmSourceTests.swift */; };
+		82F2D950A3EF481EA54B5B0F /* JustWatchFilmSourceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2FDB0B1B3A64262BB9487EF /* JustWatchFilmSourceTests.swift */; };
 		5EA50C4E170000000000000C /* RemoteCommandCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EA50C4E170000000000000B /* RemoteCommandCoordinatorTests.swift */; };
 		5EA50C4F1700000000000002 /* NotificationSentenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EA50C4F1700000000000001 /* NotificationSentenceTests.swift */; };
 		5F7E32EBD5AABB9509A45DBD /* KingfisherImageCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8FA0EC2AB65F7E504507BAE /* KingfisherImageCache.swift */; };
@@ -714,16 +715,19 @@
 		2EC2645B47994113AD9D029F /* DailymeFilmSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40025803138449B28965CA52 /* DailymeFilmSource.swift */; };
 		CA5E0AC0D41E49BDAF4ADDA1 /* GermanFilmCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CDCEE1934674BFEA242C3E8 /* GermanFilmCatalog.swift */; };
 		8228B018A935490FA1890936 /* NetzkinoFilmSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB53ACD78BC84A32BF90F9B5 /* NetzkinoFilmSource.swift */; };
+		6227C8A29F5D42C9AE1E4799 /* JustWatchFilmSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = F13C31920C0D49CE8F185102 /* JustWatchFilmSource.swift */; };
 		0B6B615696E64E81B99139D6 /* FilmPortalPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC96982662EA4ADABBCF8AB9 /* FilmPortalPlayer.swift */; };
 		B5D065B89D51D0D2685B523B /* UnifiedCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 129F0CAF573262CCF327F489 /* UnifiedCatalog.swift */; };
 		5697007C1EF340B1BD5055CC /* DailymeFilmSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40025803138449B28965CA52 /* DailymeFilmSource.swift */; };
 		1E55810FD6934C99AD56C336 /* GermanFilmCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CDCEE1934674BFEA242C3E8 /* GermanFilmCatalog.swift */; };
 		19630D8ED9D74141A97DF342 /* NetzkinoFilmSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB53ACD78BC84A32BF90F9B5 /* NetzkinoFilmSource.swift */; };
+		DAA3F28B21414B99941959B8 /* JustWatchFilmSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = F13C31920C0D49CE8F185102 /* JustWatchFilmSource.swift */; };
 		0A9DDCBACA2C4AB7BBCE7982 /* FilmPortalPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC96982662EA4ADABBCF8AB9 /* FilmPortalPlayer.swift */; };
 		F9F9209A7EE799FAF88B9BAD /* UnifiedCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 129F0CAF573262CCF327F489 /* UnifiedCatalog.swift */; };
 		705C4F470ED645F09883CC28 /* DailymeFilmSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40025803138449B28965CA52 /* DailymeFilmSource.swift */; };
 		CCD1400BB41343B2A22AED89 /* GermanFilmCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CDCEE1934674BFEA242C3E8 /* GermanFilmCatalog.swift */; };
 		6B1518E6CBC546D7AAD3A0BB /* NetzkinoFilmSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB53ACD78BC84A32BF90F9B5 /* NetzkinoFilmSource.swift */; };
+		5D9203C6DECC4B178BA189AE /* JustWatchFilmSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = F13C31920C0D49CE8F185102 /* JustWatchFilmSource.swift */; };
 		3721E93047314890BCFE1C26 /* FilmPortalPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC96982662EA4ADABBCF8AB9 /* FilmPortalPlayer.swift */; };
 		EF947966B5D4814492286CA9 /* UnifiedCatalogViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61C79817DF2E7AA7A86DFDD5 /* UnifiedCatalogViews.swift */; };
 		A094018C61A214BFFB1C0CAC /* UnifiedCatalogViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61C79817DF2E7AA7A86DFDD5 /* UnifiedCatalogViews.swift */; };
@@ -932,6 +936,7 @@
 		5EA50C4E1700000000000009 /* PlaybackRoutingTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PlaybackRoutingTests.swift; sourceTree = "<group>"; };
 		6DECBB220A2F4AE296044FD5 /* DailymeFilmSourceTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DailymeFilmSourceTests.swift; sourceTree = "<group>"; };
 		9805B1C396314FA69E04DBA7 /* NetzkinoFilmSourceTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NetzkinoFilmSourceTests.swift; sourceTree = "<group>"; };
+		C2FDB0B1B3A64262BB9487EF /* JustWatchFilmSourceTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = JustWatchFilmSourceTests.swift; sourceTree = "<group>"; };
 		5EA50C4E170000000000000B /* RemoteCommandCoordinatorTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RemoteCommandCoordinatorTests.swift; sourceTree = "<group>"; };
 		5EA50C4F1700000000000001 /* NotificationSentenceTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NotificationSentenceTests.swift; sourceTree = "<group>"; };
 		64D936FD5217C795DA8427FB /* UserActivityCodableTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = UserActivityCodableTests.swift; sourceTree = "<group>"; };
@@ -1030,6 +1035,7 @@
 		40025803138449B28965CA52 /* DailymeFilmSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DailymeFilmSource.swift; sourceTree = "<group>"; };
 		7CDCEE1934674BFEA242C3E8 /* GermanFilmCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GermanFilmCatalog.swift; sourceTree = "<group>"; };
 		FB53ACD78BC84A32BF90F9B5 /* NetzkinoFilmSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetzkinoFilmSource.swift; sourceTree = "<group>"; };
+		F13C31920C0D49CE8F185102 /* JustWatchFilmSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JustWatchFilmSource.swift; sourceTree = "<group>"; };
 		EC96982662EA4ADABBCF8AB9 /* FilmPortalPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilmPortalPlayer.swift; sourceTree = "<group>"; };
 		61C79817DF2E7AA7A86DFDD5 /* UnifiedCatalogViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnifiedCatalogViews.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -1151,6 +1157,7 @@
 				40025803138449B28965CA52 /* DailymeFilmSource.swift */,
 				7CDCEE1934674BFEA242C3E8 /* GermanFilmCatalog.swift */,
 				FB53ACD78BC84A32BF90F9B5 /* NetzkinoFilmSource.swift */,
+				F13C31920C0D49CE8F185102 /* JustWatchFilmSource.swift */,
 				EC96982662EA4ADABBCF8AB9 /* FilmPortalPlayer.swift */,
 				F7CCE6DA1DD1F6D9527DEF8A /* BundledUnifiedSource.swift */,
 				E8DD8DAC55E6C287FED26B2A /* AutomaticPlaybackCoordinator.swift */,
@@ -1434,6 +1441,7 @@
 				5EA50C4E1700000000000009 /* PlaybackRoutingTests.swift */,
 				6DECBB220A2F4AE296044FD5 /* DailymeFilmSourceTests.swift */,
 				9805B1C396314FA69E04DBA7 /* NetzkinoFilmSourceTests.swift */,
+				C2FDB0B1B3A64262BB9487EF /* JustWatchFilmSourceTests.swift */,
 				5EA50C4E170000000000000B /* RemoteCommandCoordinatorTests.swift */,
 				5EA50C4D170000000000A1 /* CastSessionListenerSelectorTests.swift */,
 				5EA50C4F1700000000000001 /* NotificationSentenceTests.swift */,
@@ -1731,6 +1739,7 @@
 				5EA50C4E170000000000000A /* PlaybackRoutingTests.swift in Sources */,
 				7AD95133D39645669359A356 /* DailymeFilmSourceTests.swift in Sources */,
 				8917404A0FB24A589A4E06A9 /* NetzkinoFilmSourceTests.swift in Sources */,
+				82F2D950A3EF481EA54B5B0F /* JustWatchFilmSourceTests.swift in Sources */,
 				5EA50C4E170000000000000C /* RemoteCommandCoordinatorTests.swift in Sources */,
 				5EA50C4D170000000000A2 /* CastSessionListenerSelectorTests.swift in Sources */,
 				5EA50C4F1700000000000002 /* NotificationSentenceTests.swift in Sources */,
@@ -1799,6 +1808,7 @@
 				705C4F470ED645F09883CC28 /* DailymeFilmSource.swift in Sources */,
 				CCD1400BB41343B2A22AED89 /* GermanFilmCatalog.swift in Sources */,
 				6B1518E6CBC546D7AAD3A0BB /* NetzkinoFilmSource.swift in Sources */,
+				5D9203C6DECC4B178BA189AE /* JustWatchFilmSource.swift in Sources */,
 				3721E93047314890BCFE1C26 /* FilmPortalPlayer.swift in Sources */,
 				D6D70FDF4886028305F5468C /* BundledUnifiedSource.swift in Sources */,
 				B15BE21960F3CE9DF83AE1F0 /* AutomaticPlaybackCoordinator.swift in Sources */,
@@ -2018,6 +2028,7 @@
 				5697007C1EF340B1BD5055CC /* DailymeFilmSource.swift in Sources */,
 				1E55810FD6934C99AD56C336 /* GermanFilmCatalog.swift in Sources */,
 				19630D8ED9D74141A97DF342 /* NetzkinoFilmSource.swift in Sources */,
+				DAA3F28B21414B99941959B8 /* JustWatchFilmSource.swift in Sources */,
 				0A9DDCBACA2C4AB7BBCE7982 /* FilmPortalPlayer.swift in Sources */,
 				6AD80FCAA64432BE5A28FB1C /* BundledUnifiedSource.swift in Sources */,
 				7B23BBD3932B911541FD8CB6 /* AutomaticPlaybackCoordinator.swift in Sources */,
@@ -2238,6 +2249,7 @@
 				2EC2645B47994113AD9D029F /* DailymeFilmSource.swift in Sources */,
 				CA5E0AC0D41E49BDAF4ADDA1 /* GermanFilmCatalog.swift in Sources */,
 				8228B018A935490FA1890936 /* NetzkinoFilmSource.swift in Sources */,
+				6227C8A29F5D42C9AE1E4799 /* JustWatchFilmSource.swift in Sources */,
 				0B6B615696E64E81B99139D6 /* FilmPortalPlayer.swift in Sources */,
 				B9279493B75037279BC5D7B2 /* BundledUnifiedSource.swift in Sources */,
 				3F8E9B03C18DE99F70927930 /* AutomaticPlaybackCoordinator.swift in Sources */,
@@ -2468,7 +2480,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 129;
+				CURRENT_PROJECT_VERSION = 130;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
@@ -2485,7 +2497,7 @@
 					"@executable_path/Frameworks",
 				);
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				MARKETING_VERSION = 1.3.6;
+				MARKETING_VERSION = 1.3.7;
 				PRODUCT_BUNDLE_IDENTIFIER = com.shirox.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = appletvos;
@@ -2506,7 +2518,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 129;
+				CURRENT_PROJECT_VERSION = 130;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
@@ -2519,7 +2531,7 @@
 					"@executable_path/Frameworks",
 				);
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				MARKETING_VERSION = 1.3.6;
+				MARKETING_VERSION = 1.3.7;
 				PRODUCT_BUNDLE_IDENTIFIER = com.shirox.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = appletvos;
@@ -2626,7 +2638,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 129;
+				CURRENT_PROJECT_VERSION = 130;
 				DEVELOPMENT_TEAM = JRMTH65Z3H;
 				ENABLE_TESTABILITY = YES;
 				INFOPLIST_FILE = Shirox/Info.plist;
@@ -2635,7 +2647,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.3.6;
+				MARKETING_VERSION = 1.3.7;
 				PRODUCT_NAME = Shirox;
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SDKROOT = iphoneos;
@@ -2671,7 +2683,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = "shirox-icon";
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 129;
+				CURRENT_PROJECT_VERSION = 130;
 				DEAD_CODE_STRIPPING = YES;
 				INFOPLIST_FILE = Shirox/Info.plist;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.entertainment";
@@ -2680,7 +2692,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.3.6;
+				MARKETING_VERSION = 1.3.7;
 				PRODUCT_NAME = Shirox;
 				SDKROOT = macosx;
 				SUPPORTS_MACCATALYST = NO;
@@ -2697,7 +2709,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 129;
+				CURRENT_PROJECT_VERSION = 130;
 				DEVELOPMENT_TEAM = JRMTH65Z3H;
 				INFOPLIST_FILE = Shirox/Info.plist;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.entertainment";
@@ -2705,7 +2717,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.3.6;
+				MARKETING_VERSION = 1.3.7;
 				PRODUCT_NAME = Shirox;
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SDKROOT = iphoneos;
@@ -2786,7 +2798,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = "shirox-icon";
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 129;
+				CURRENT_PROJECT_VERSION = 130;
 				DEAD_CODE_STRIPPING = YES;
 				INFOPLIST_FILE = Shirox/Info.plist;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.entertainment";
@@ -2795,7 +2807,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.3.6;
+				MARKETING_VERSION = 1.3.7;
 				PRODUCT_NAME = Shirox;
 				SDKROOT = macosx;
 				SUPPORTS_MACCATALYST = NO;

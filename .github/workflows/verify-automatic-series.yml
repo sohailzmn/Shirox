@@ -88,6 +88,7 @@ jobs:
             -test-timeouts-enabled YES -default-test-execution-time-allowance 150 -maximum-test-execution-time-allowance 180 \
             -only-testing:ShiroxTests/PlaybackRoutingTests \
             -only-testing:ShiroxTests/NetzkinoFilmSourceTests \
+            -only-testing:ShiroxTests/JustWatchFilmSourceTests \
             -only-testing:ShiroxTests/DailymeFilmSourceTests \
             -only-testing:ShiroxTests/AnimeModulePreferenceTests/testFilmSearchKeepsOnlyDistinctSourceBackedMoviesInSearchOrder \
             -only-testing:ShiroxTests/CloudflareBypassClearanceTests \
