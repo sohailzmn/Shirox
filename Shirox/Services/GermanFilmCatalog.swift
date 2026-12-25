@@ -14,6 +14,17 @@ enum FilmPlaybackError: LocalizedError {
     }
 }
 
+/// A user-initiated web search, separate from verified playback and history.
+enum KinoXFilmSearch {
+    static func url(for query: String) -> URL? {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty,
+              let value = term.addingPercentEncoding(withAllowedCharacters:
+                CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")) else { return nil }
+        return URL(string: "https://kinox.fans/?do=search&subaction=search&story=" + value)
+    }
+}
+
 /// History, bookmarks and search use a stable publisher reference. Media URLs
 /// are resolved at play time and never stored in the catalogue.
 @MainActor

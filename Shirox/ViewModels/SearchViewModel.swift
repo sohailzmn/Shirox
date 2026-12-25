@@ -22,6 +22,8 @@ final class SearchViewModel: ObservableObject {
     @Published var catalogError: String?
     @Published private(set) var catalogLoading = false
     @Published private(set) var filmResults: [CatalogTitle] = []
+    @Published private var catalogFilms: [CatalogTitle] = []
+    var filmListings: [CatalogTitle] { Self.unmatchedListings(catalogFilms, available: filmResults) }
     @Published private(set) var filmsLoading = false
     @Published private(set) var filmError: String?
     @Published private(set) var primaryLoading = false
@@ -62,7 +64,7 @@ final class SearchViewModel: ObservableObject {
             do {
                 let titles = try await UnifiedCatalog.shared.search(q)
                 guard !Task.isCancelled else { return }
-                // Film cards come from the playable source, never a metadata search.
+                // Film sources and movie listings are handled separately.
                 catalogResults = CatalogAvailabilityStore.shared.rank(titles.filter { $0.kind == .series })
             } catch CatalogError.configuration {
                 // The optional TMDB key is not needed for film or module search.
@@ -128,6 +130,7 @@ final class SearchViewModel: ObservableObject {
         filmError = nil
         filmTask = Task {
             defer { if !Task.isCancelled { filmsLoading = false } }
+            async let listings: Void = loadFilmListings(q)
             do {
                 let titles = try await GermanFilmCatalog.shared.search(q) { partial in
                     guard !Task.isCancelled else { return }
@@ -139,6 +142,21 @@ final class SearchViewModel: ObservableObject {
                 guard !Task.isCancelled else { return }
                 filmError = "Die Filmsuche ist momentan nicht erreichbar."
             }
+            await listings
+        }
+    }
+
+    private func loadFilmListings(_ term: String) async {
+        guard let rows = try? await JustWatchFilmSource.shared.listings(query: term), !Task.isCancelled else { return }
+        catalogFilms = rows
+    }
+
+    nonisolated static func unmatchedListings(_ listings: [CatalogTitle], available: [CatalogTitle]) -> [CatalogTitle] {
+        let ids = Set(available.map(\.id))
+        return listings.filter { film in
+            !ids.contains(film.id) && !available.contains(where: {
+                film.year != nil && $0.year == film.year && $0.name.localizedCaseInsensitiveCompare(film.name) == .orderedSame
+            })
         }
     }
 
@@ -174,6 +192,7 @@ final class SearchViewModel: ObservableObject {
         moduleResults = []
         aniListResults = []
         filmResults = []
+        catalogFilms = []
         filmsLoading = false
         filmError = nil
         catalogLoading = false
@@ -186,7 +205,7 @@ final class SearchViewModel: ObservableObject {
 
     var isLoading: Bool { primaryLoading || catalogLoading || filmsLoading }
     var hasResults: Bool { resultCount > 0 }
-    var resultCount: Int { catalogResults.count + moduleResults.count + aniListResults.count + filmResults.count }
+    var resultCount: Int { catalogResults.count + moduleResults.count + aniListResults.count + filmResults.count + filmListings.count }
 }
 
 

@@ -466,9 +466,23 @@ final class PlaybackRoutingTests: XCTestCase {
             synopsis: "Zwei Freunde treffen sich nach vielen Jahren an einem kleinen See wieder.",
             year: "2025", sourceHref: "preview", moduleID: GermanFilmCatalog.moduleID,
             filmChannel: "dailyme", durationMinutes: 94)
-        let size = CGSize(width: 1024, height: 768)
+        try await captureFilm(title, width: 1024, name: "catalog-detail-film-ipad.png")
+    }
+
+    @MainActor func testMovieListingSnapshots() async throws {
+        let listing = CatalogTitle(id: "fixture-listing", remoteID: 0, kind: .movie, name: "Avengers: Doomsday",
+            synopsis: "Vorschau der Filmseite mit einer deutschen Beschreibung und einer externen Suche.",
+            year: "2026", sourceHref: "fixture-listing", moduleID: GermanFilmCatalog.moduleID,
+            filmChannel: JustWatchFilmSource.listingChannel, durationMinutes: 152)
+        for width in [390, 1024] {
+            try await captureFilm(listing, width: CGFloat(width), name: "catalog-detail-listing-\(width).png")
+        }
+    }
+
+    @MainActor private func captureFilm(_ title: CatalogTitle, width: CGFloat, name: String) async throws {
+        let size = CGSize(width: width, height: width < 600 ? 844 : 768)
         let controller = UIHostingController(rootView: NavigationStack { CatalogDetailScreen(title: title) }
-            .environment(\.horizontalSizeClass, .regular).preferredColorScheme(.dark))
+            .environment(\.horizontalSizeClass, width < 600 ? .compact : .regular).preferredColorScheme(.dark))
         let window = UIWindow(frame: CGRect(origin: .zero, size: size))
         window.rootViewController = controller
         window.isHidden = false
@@ -480,7 +494,7 @@ final class PlaybackRoutingTests: XCTestCase {
             controller.view.drawHierarchy(in: controller.view.bounds, afterScreenUpdates: true)
         }
         let path = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("catalog-detail-film-ipad.png")
+            .appendingPathComponent(name)
         try XCTUnwrap(image.pngData()).write(to: path)
     }
 

@@ -10,8 +10,55 @@ final class JustWatchFilmSource {
     static let shared = JustWatchFilmSource()
     private nonisolated static let site = "https://www.justwatch.com"
     private nonisolated static let provider = "JustWatch TV Free"
+    nonisolated static let listingChannel = "JustWatch"
+    struct Details: Sendable {
+        let title: CatalogTitle
+        let playback: Result<FilmPortalPage, FilmPlaybackError>
+    }
     private typealias Object = [String: Any]
     private var cache: (date: Date, titles: [CatalogTitle])?
+    private typealias SearchPage = (free: [CatalogTitle], listings: [CatalogTitle])
+    private var recent: [String: (date: Date, page: SearchPage)] = [:]
+    private var pending: [String: Task<SearchPage, Error>] = [:]
+
+    /// Discovery only. A matching title may be in cinemas, paid or unavailable.
+    /// Its stable film URL lets resolve(_:) check for a free offer again later.
+    func listings(query: String) async throws -> [CatalogTitle] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return [] }
+        if term.caseInsensitiveCompare("Doomsday") == .orderedSame {
+            // The short query does not include the Marvel film in the first results.
+            async let original = try? searchPage(term)
+            async let expanded = try? searchPage("Avengers Doomsday")
+            let (base, alias) = await (original, expanded)
+            try Task.checkCancellation()
+            guard base != nil || alias != nil else { throw FilmPlaybackError.connection }
+            return Self.listingMatches(base?.listings ?? [], query: term, expanded: alias?.listings ?? [])
+        }
+        let page = try await searchPage(term)
+        try Task.checkCancellation()
+        return Self.listingMatches(page.listings, query: term)
+    }
+
+    /// The playback and discovery searches normally start together. Keep only
+    /// parsed rows and share the in-flight request between these two callers.
+    private func searchPage(_ term: String) async throws -> SearchPage {
+        try Task.checkCancellation()
+        let key = term.lowercased()
+        if let hit = recent[key], Date().timeIntervalSince(hit.date) < 90 { return hit.page }
+        if let task = pending[key] { return try await task.value }
+        let task = Task {
+            defer { pending[key] = nil }
+            let page = try await Self.search(term)
+            if recent.count >= 8, let oldest = recent.min(by: { $0.value.date < $1.value.date }) {
+                recent[oldest.key] = nil
+            }
+            recent[key] = (Date(), page)
+            return page
+        }
+        pending[key] = task
+        return try await task.value
+    }
 
     func films(query: String?) async throws -> [CatalogTitle] {
         guard let query else {
@@ -32,7 +79,8 @@ final class JustWatchFilmSource {
         let local = (cache?.titles ?? []).filter { $0.name.localizedStandardContains(term) }
         var remote: [CatalogTitle] = []
         do {
-            remote = try await Self.search(term)
+            remote = try await searchPage(term).free
+            try Task.checkCancellation()
         } catch {
             try Task.checkCancellation()
             if local.isEmpty { throw FilmPlaybackError.connection }
@@ -102,19 +150,23 @@ final class JustWatchFilmSource {
         return parseGrid(html)
     }
 
-    private nonisolated static func search(_ term: String) async throws -> [CatalogTitle] {
+    private nonisolated static func search(_ term: String) async throws -> SearchPage {
         var components = URLComponents(string: site + "/de/Suche")!
         components.queryItems = [URLQueryItem(name: "q", value: term)]
-        guard let url = components.url else { return [] }
-        return parseSearch(try await read(url))
+        guard let url = components.url else { return ([], []) }
+        return parseRows(try await read(url))
     }
 
     private nonisolated static func detail(_ title: CatalogTitle) async throws -> FilmPortalPage {
+        try await inspect(title).playback.get()
+    }
+
+    nonisolated static func inspect(_ title: CatalogTitle) async throws -> Details {
         guard title.kind == .movie, title.moduleID == GermanFilmCatalog.moduleID,
               title.id == title.sourceHref, accepts(title.id), let url = URL(string: title.id) else {
             throw FilmPlaybackError.unavailable
         }
-        return try parsePage(try await read(url), title: title)
+        return try parseDetails(try await read(url), title: title)
     }
 
     private nonisolated static func captures(_ pattern: String, _ text: String) -> [String] {
@@ -152,6 +204,11 @@ final class JustWatchFilmSource {
         return rows
     }
 
+    private nonisolated static func decoded(_ value: String) -> String {
+        value.replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'").replacingOccurrences(of: "&amp;", with: "&")
+    }
+
     private nonisolated static func card(_ html: String) -> CatalogTitle? {
         guard let path = captures(#"<a\b[^>]*\shref="((?:https://www\.justwatch\.com)?/de/Film/[^"]+)""#, html).first,
               let img = captures(#"(<img\b[^>]*\ssrc="https://images\.justwatch\.com/poster/[^"]+"[^>]*>)"#, html).first,
@@ -159,8 +216,7 @@ final class JustWatchFilmSource {
               let poster = captures(#"\ssrc="([^"]+)""#, img).first else { return nil }
         let href = path.hasPrefix("/") ? site + path : path
         guard accepts(href) else { return nil }
-        let name = alt.replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&#39;", with: "'").replacingOccurrences(of: "&amp;", with: "&")
+        let name = decoded(captures(#"<span class="header-title"[^>]*>([^<]+)</span>"#, html).first ?? alt)
         return CatalogTitle(id: href, remoteID: 0, kind: .movie, name: name, poster: poster,
                             sourceHref: href, moduleID: GermanFilmCatalog.moduleID, filmChannel: provider)
     }
@@ -175,16 +231,54 @@ final class JustWatchFilmSource {
     }
 
     nonisolated static func parseSearch(_ html: String) -> [CatalogTitle] {
-        unique(containers("title-list-row__row", in: html).compactMap { row in
+        parseRows(html).free
+    }
+
+    private nonisolated static func parseRows(_ html: String) -> SearchPage {
+        var free: [CatalogTitle] = []
+        var listings: [CatalogTitle] = []
+        for row in containers("title-list-row__row", in: html) {
+            guard var item = card(row) else { continue }
+            item.year = captures(#"<span class="header-year"[^>]*>\s*\(([0-9]{4})\)"#, row).first
+            item.synopsis = captures(#"<(?:p|div|span)\b[^>]*(?:itemprop="description"|class="(?:title-list-row__)?(?:synopsis|description)")[^>]*>([^<]+)<"#, row)
+                .first.map(decoded)
             let buttons = captures(#"(<button\b[^>]*class="offer"[^>]*>.*?</button>)"#, row)
-            guard buttons.contains(where: {
+            if buttons.contains(where: {
                 $0.contains("alt=\"\(provider)\"") && $0.contains(">Kostenlos</span>")
-            }) else { return nil }
-            return card(row)
-        })
+            }) { free.append(item) }
+            item.filmChannel = listingChannel
+            listings.append(item)
+        }
+        return (unique(free), unique(listings))
+    }
+
+    nonisolated static func parseListings(_ html: String, query: String, expandedHTML: String? = nil) -> [CatalogTitle] {
+        listingMatches(parseRows(html).listings, query: query, expanded: expandedHTML.map { parseRows($0).listings } ?? [])
+    }
+
+    private nonisolated static func listingMatches(_ titles: [CatalogTitle], query: String,
+                                                 expanded: [CatalogTitle] = []) -> [CatalogTitle] {
+        func words(_ name: String) -> [String] {
+            name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "de_DE"))
+                .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        }
+        let terms = words(query)
+        guard !terms.isEmpty else { return [] }
+        let related = expanded.filter { words($0.name) == ["avengers", "doomsday"] }
+        let matches = unique(related + titles).filter { item in
+            let name = words(item.name)
+            return terms.allSatisfy { term in
+                term == item.year || name.contains(where: { $0 == term || (term.count >= 3 && $0.hasPrefix(term)) })
+            }
+        }
+        return Array(matches.prefix(6))
     }
 
     nonisolated static func parsePage(_ html: String, title: CatalogTitle) throws -> FilmPortalPage {
+        try parseDetails(html, title: title).playback.get()
+    }
+
+    nonisolated static func parseDetails(_ html: String, title: CatalogTitle) throws -> Details {
         guard let href = title.sourceHref, accepts(href), title.id == href else { throw FilmPlaybackError.unavailable }
         let scripts = captures(#"<script\b[^>]*type="application/ld\+json"[^>]*>(.*?)</script>"#, html)
         let graph = scripts.flatMap { script -> [Object] in
@@ -194,6 +288,28 @@ final class JustWatchFilmSource {
         guard let movie = graph.first(where: { $0["@type"] as? String == "Movie" && $0["@id"] as? String == href }),
               let name = movie["name"] as? String, !name.isEmpty else { throw FilmPlaybackError.unavailable }
 
+        var film = CatalogTitle(id: href, remoteID: 0, kind: .movie, name: name,
+                                originalName: movie["alternateName"] as? String, poster: title.poster,
+                                synopsis: movie["description"] as? String ?? title.synopsis,
+                                year: (movie["dateCreated"] as? String).map { String($0.prefix(4)) } ?? title.year,
+                                genres: movie["genre"] as? [String] ?? [], sourceHref: href,
+                                moduleID: GermanFilmCatalog.moduleID, filmChannel: listingChannel)
+        if let duration = movie["duration"] as? String {
+            let hours = captures(#"([0-9]{1,2})H"#, duration).first.flatMap(Int.init) ?? 0
+            let minutes = captures(#"([0-9]{1,3})M"#, duration).first.flatMap(Int.init) ?? 0
+            if hours + minutes > 0 { film.durationMinutes = hours * 60 + minutes }
+        }
+        do {
+            let url = try verifiedPlayerURL(html, movie: movie, href: href)
+            var verified = film
+            verified.filmChannel = provider
+            return Details(title: film, playback: .success(FilmPortalPage(title: verified, playerURL: url)))
+        } catch let reason as FilmPlaybackError {
+            return Details(title: film, playback: .failure(reason))
+        }
+    }
+
+    private nonisolated static func verifiedPlayerURL(_ html: String, movie: Object, href: String) throws -> URL {
         let offers = containers("offer-container", in: html).filter {
             $0.contains("alt=\"\(provider)\"") &&
             $0.range(of: #"<p class="offer__label__text"[^>]*>\s*<span[^>]*>\s*Kostenlos\s*</span>"#,
@@ -219,18 +335,6 @@ final class JustWatchFilmSource {
         let info = offer["additionalProperty"] as? [Object] ?? []
         if let audio = info.first(where: { $0["name"] as? String == "audioLanguage" }),
            (audio["value"] as? [String])?.contains("de") != true { throw FilmPlaybackError.language }
-
-        var film = CatalogTitle(id: href, remoteID: 0, kind: .movie, name: name,
-                                originalName: movie["alternateName"] as? String, poster: title.poster,
-                                synopsis: movie["description"] as? String,
-                                year: (movie["dateCreated"] as? String).map { String($0.prefix(4)) },
-                                genres: movie["genre"] as? [String] ?? [], sourceHref: href,
-                                moduleID: GermanFilmCatalog.moduleID, filmChannel: provider)
-        if let duration = movie["duration"] as? String {
-            let hours = captures(#"([0-9]{1,2})H"#, duration).first.flatMap(Int.init) ?? 0
-            let minutes = captures(#"([0-9]{1,3})M"#, duration).first.flatMap(Int.init) ?? 0
-            if hours + minutes > 0 { film.durationMinutes = hours * 60 + minutes }
-        }
-        return FilmPortalPage(title: film, playerURL: url)
+        return url
     }
 }

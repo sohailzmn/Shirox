@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import SafariServices
+#endif
 
 struct CatalogAccessSettings: View {
     @ObservedObject private var config = CatalogConfiguration.shared
@@ -144,7 +147,47 @@ struct CatalogShelf: View {
     }
 }
 
+struct FilmWebSearchButton: View {
+    let query: String
+    @State private var showingSearch = false
+
+    var body: some View {
+        if let url = KinoXFilmSearch.url(for: query) {
+            VStack(alignment: .leading, spacing: 5) {
+                #if os(iOS)
+                Button { showingSearch = true } label: {
+                    Label("Auf KinoX suchen", systemImage: "safari")
+                }
+                .buttonStyle(.bordered)
+                .sheet(isPresented: $showingSearch) {
+                    FilmSearchBrowser(url: url).ignoresSafeArea()
+                }
+                #elseif os(macOS)
+                Link("Auf KinoX suchen", destination: url)
+                #endif
+                #if os(iOS) || os(macOS)
+                Text("Externe Suche auf kinox.fans · Ton und Verfügbarkeit ungeprüft")
+                    .font(.caption).foregroundStyle(.secondary)
+                #endif
+            }
+        }
+    }
+}
+
+#if os(iOS)
+private struct FilmSearchBrowser: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        SFSafariViewController(url: url)
+    }
+
+    func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
+}
+#endif
+
 private extension CatalogTitle {
+    var listingOnly: Bool { kind == .movie && filmChannel == JustWatchFilmSource.listingChannel }
     var filmInfo: String {
         [filmChannel, year, durationMinutes.map { "\($0) Min." }].compactMap { $0 }.joined(separator: " · ")
     }
@@ -184,7 +227,8 @@ struct CatalogPoster: View {
             if let synopsis = title.synopsis, !synopsis.isEmpty {
                 Text(synopsis).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
-            Text(availability.state(title.id).label).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+            Text(title.listingOnly ? "Verfügbarkeit prüfen" : availability.state(title.id).label)
+                .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
         }.foregroundStyle(.primary)
     }
 }
@@ -208,7 +252,8 @@ private struct CatalogHero: View {
                     Text(title.name).font(sizeClass == .compact ? .title2.bold() : .largeTitle.bold()).lineLimit(2)
                     if let synopsis = title.synopsis, !synopsis.isEmpty { Text(synopsis).font(.subheadline).lineLimit(2) }
                     if showsAction {
-                        Label("Details und Wiedergabe", systemImage: "play.fill")
+                        Label(title.listingOnly ? "Verfügbarkeit prüfen" : "Details und Wiedergabe",
+                              systemImage: title.listingOnly ? "magnifyingglass" : "play.fill")
                             .font(.subheadline.bold()).padding(.horizontal, 16).padding(.vertical, 10)
                             .background(.white, in: Capsule()).foregroundStyle(.black)
                     }
@@ -231,8 +276,11 @@ struct CatalogDetailScreen: View {
     @State private var sourceSynopsis: String?
     @State private var sourceMetadata: ModuleJSRunner.SourceMetadata?
     @State private var filmPage: FilmPortalPage?
+    @State private var listingDetails: CatalogTitle?
+    @State private var filmCheckID = UUID()
+    @State private var checkingFilm = false
     private var displayedTitle: CatalogTitle {
-        var value = filmPage?.title ?? title
+        var value = filmPage?.title ?? listingDetails ?? title
         if let sourceSynopsis { value.synopsis = sourceSynopsis }
         if let image = sourceMetadata?.image, value.poster?.isEmpty != false { value.poster = image }
         if let backdrop = sourceMetadata?.backdrop { value.backdrop = backdrop }
@@ -261,6 +309,11 @@ struct CatalogDetailScreen: View {
         let e = item.episodeHref.flatMap { ModuleSeasonRouting.episodeNumber(for: $0) } ?? item.sourceEpisode ?? item.episodeNumber
         return "\(item.watchedSeconds > 0 ? "Weiterschauen" : "Abspielen") · S\(s) F\(e)"
     }
+    @ViewBuilder private var synopsisText: some View {
+        if let synopsis = displayedTitle.synopsis, !synopsis.isEmpty { Text(synopsis) }
+        else if !checkingFilm { Text("Deutsche Beschreibung nicht verfügbar.").foregroundStyle(.secondary) }
+    }
+
     private func sourceLink(_ number: Int) -> EpisodeLink? {
         sourceIndex[season]?[number]
     }
@@ -290,31 +343,47 @@ struct CatalogDetailScreen: View {
                     } else {
                         Text([title.kind.label, title.year].compactMap { $0 }.joined(separator: " · ")).foregroundStyle(.secondary)
                     }
-                    Text(availability.state(title.id).label).font(.caption)
+                    if !displayedTitle.listingOnly {
+                        Text(availability.state(title.id).label).font(.caption)
+                    }
                     Button { watchlist.toggle(displayedTitle) } label: {
                         Label(watchlist.contains(title) ? "Aus Merkliste entfernen" : "Zur Merkliste hinzufügen",
                               systemImage: watchlist.contains(title) ? "checkmark" : "plus")
                     }.buttonStyle(.bordered)
-                    if let synopsis = displayedTitle.synopsis, !synopsis.isEmpty { Text(synopsis) }
-                    else { Text("Deutsche Beschreibung nicht verfügbar.").foregroundStyle(.secondary) }
+                    if title.kind != .movie { synopsisText }
                     if let media = title.anime {
                         NavigationLink("Anime-Details und Merkliste") { AniListDetailView(mediaId: media.id, preloadedMedia: media) }
                     }
-                    Button {
-                        if title.kind == .movie { AutomaticPlaybackCoordinator.shared.playFilm(displayedTitle, saved: savedItem, resolved: filmPage) }
-                        else if let item = savedItem { AutomaticPlaybackCoordinator.shared.resume(item) }
-                        else { play(episode: firstEpisode) }
-                    } label: {
-                        Label(resumeLabel, systemImage: "play.fill")
-                            .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
-                    }.buttonStyle(.borderedProminent).disabled(loading || (title.kind == .movie ? title.moduleID != GermanFilmCatalog.moduleID :
-                        (savedItem == nil && title.sourceHref != nil && episodes.isEmpty)))
-                    if let item = savedItem, item.totalSeconds > 0 {
-                        EpisodeProgressIndicator(record: EpisodePlaybackProgress(item))
+                    if displayedTitle.listingOnly {
+                        if checkingFilm {
+                            ProgressView("Deutsche Fassung wird geprüft …")
+                        } else {
+                            Button { filmCheckID = UUID() } label: {
+                                Label("Verfügbarkeit erneut prüfen", systemImage: "arrow.clockwise")
+                            }.buttonStyle(.bordered)
+                        }
+                    } else {
+                        Button {
+                            if title.kind == .movie { AutomaticPlaybackCoordinator.shared.playFilm(displayedTitle, saved: savedItem, resolved: filmPage) }
+                            else if let item = savedItem { AutomaticPlaybackCoordinator.shared.resume(item) }
+                            else { play(episode: firstEpisode) }
+                        } label: {
+                            Label(resumeLabel, systemImage: "play.fill")
+                                .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
+                        }.buttonStyle(.borderedProminent).disabled(loading || (title.kind == .movie ? title.moduleID != GermanFilmCatalog.moduleID :
+                            (savedItem == nil && title.sourceHref != nil && episodes.isEmpty)))
+                        if let item = savedItem, item.totalSeconds > 0 {
+                            EpisodeProgressIndicator(record: EpisodePlaybackProgress(item))
+                        }
+                        Text(title.kind == .movie ? "Wiedergabe im Originalplayer des Anbieters · Kostenlos mit Werbung" :
+                            "Deutsch bevorzugt · danach deutsche, zuletzt englische Untertitel")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
-                    Text(title.kind == .movie ? "Wiedergabe im Originalplayer des Anbieters · Kostenlos mit Werbung" :
-                        "Deutsch bevorzugt · danach deutsche, zuletzt englische Untertitel")
-                        .font(.caption).foregroundStyle(.secondary)
+                    if title.kind == .movie {
+                        FilmWebSearchButton(query: displayedTitle.name)
+                        if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
+                        synopsisText
+                    }
                     if !seasons.isEmpty {
                         Picker("Staffel", selection: $season) {
                             ForEach(seasons) { Text($0.name).tag($0.number) }
@@ -338,7 +407,7 @@ struct CatalogDetailScreen: View {
                         }.buttonStyle(.plain).disabled(!episode.released || loading)
                     }
                     if loading { ProgressView("Quelle und Folge werden geprüft …") }
-                    if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
+                    if title.kind != .movie, let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
                     if title.isTMDB {
                         Link("Metadaten: TMDB", destination: URL(string: "https://www.themoviedb.org/\(title.tmdbType)/\(title.remoteID)")!)
                             .font(.caption)
@@ -350,15 +419,37 @@ struct CatalogDetailScreen: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .task {
+        .task(id: filmCheckID) {
             if title.kind == .movie {
                 guard title.moduleID == GermanFilmCatalog.moduleID, title.sourceHref != nil else {
                     error = "Nur Katalogeintrag. Suche den Film unter „Filme auf Deutsch“."
                     return
                 }
-                do { filmPage = try await GermanFilmCatalog.shared.resolve(title) }
-                catch let reason as FilmPlaybackError { self.error = reason.localizedDescription }
-                catch { /* Playback retries independently of optional metadata. */ }
+                checkingFilm = true
+                filmPage = nil
+                self.error = nil
+                defer { if !Task.isCancelled { checkingFilm = false } }
+                do {
+                    if title.listingOnly {
+                        let details = try await JustWatchFilmSource.inspect(title)
+                        try Task.checkCancellation()
+                        listingDetails = details.title
+                        let page = try details.playback.get()
+                        guard page.title.id == title.id, page.accepts(page.playerURL) else { throw FilmPlaybackError.unavailable }
+                        filmPage = page
+                    } else {
+                        let result = try await GermanFilmCatalog.shared.resolve(title)
+                        try Task.checkCancellation()
+                        filmPage = result
+                    }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    if let reason = error as? FilmPlaybackError {
+                        if case .unavailable = reason, title.listingOnly {
+                            self.error = "Bei JustWatch TV Free ist zurzeit keine kostenlose deutsche Fassung bestätigt. Beim Öffnen aus der Merkliste prüft Shirox erneut."
+                        } else { self.error = reason.localizedDescription }
+                    } else { self.error = "Die Verfügbarkeit konnte gerade nicht geprüft werden." }
+                }
                 return
             }
             if let href = title.sourceHref, let bundled = BundledUnifiedSource.module {
