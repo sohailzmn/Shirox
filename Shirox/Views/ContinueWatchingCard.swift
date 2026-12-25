@@ -5,6 +5,7 @@ import Combine
 
 /// Where a Continue Watching context-menu item wants to navigate.
 enum ContinueWatchingNavTarget {
+    case film(CatalogTitle)
     case detail(ContinueWatchingItem)
     case anilist(ContinueWatchingItem)
 }
@@ -12,6 +13,8 @@ enum ContinueWatchingNavTarget {
 @ViewBuilder
 private func cwNavDestination(_ target: ContinueWatchingNavTarget) -> some View {
     switch target {
+    case .film(let title):
+        CatalogDetailScreen(title: title)
     case .detail(let item):
         if let href = item.detailHref, let mid = item.moduleId {
             DetailView(
@@ -97,7 +100,7 @@ struct ContinueWatchingSection: View {
                     #endif
                 }
             } label: { card }
-        } else if item.sourceReferenceOnly == true || item.usesSourceResume {
+        } else if info.isFilm || item.sourceReferenceOnly == true || item.usesSourceResume {
             Button { AutomaticPlaybackCoordinator.shared.resume(item) } label: { card }
         } else if item.isPlaceholder, let aniListID = item.aniListID {
             // AniList Up Next — navigate to detail to pick episode
@@ -418,7 +421,15 @@ struct ContinueWatchingSection: View {
 
     @ViewBuilder
     private func contextMenuItems(for item: ContinueWatchingItem) -> some View {
-        if let _ = item.detailHref, let mid = item.moduleId {
+        if item.moduleId == GermanFilmCatalog.moduleID {
+            if let title = GermanFilmCatalog.title(for: item) {
+                Button {
+                    navTarget = .film(title)
+                } label: {
+                    Label("Filmdetails anzeigen", systemImage: "film")
+                }
+            }
+        } else if item.detailHref != nil, let mid = item.moduleId {
             Button {
                 if let module = ModuleManager.shared.modules.first(where: { $0.id == mid }) {
                     ModuleManager.shared.selectModule(module)
@@ -448,6 +459,7 @@ struct ContinueWatchingSection: View {
 /// The card and VoiceOver must describe the same episode as the resume coordinator.
 /// A saved position can belong to a rewatch, even if a previous viewing is complete.
 struct ContinueWatchingCardInfo {
+    let isFilm: Bool
     let isCaughtUp: Bool
     let episode: String
     let status: String
@@ -456,13 +468,16 @@ struct ContinueWatchingCardInfo {
     let accessibilityLabel: String
 
     init(_ item: ContinueWatchingItem) {
+        isFilm = item.moduleId == GermanFilmCatalog.moduleID
         let available = item.availableEpisodes ?? 0
         let ongoing = item.isAiring ?? (item.totalEpisodes.map { available < $0 } ?? true)
-        isCaughtUp = item.isPlaceholder && ongoing && available > 0 && item.episodeNumber > available
+        isCaughtUp = !isFilm && item.isPlaceholder && ongoing && available > 0 && item.episodeNumber > available
 
         let season = item.episodeHref.flatMap { ModuleSeasonRouting.seasonNumber(for: $0) } ?? item.sourceSeason
         let number = item.episodeHref.flatMap { ModuleSeasonRouting.episodeNumber(for: $0) } ?? item.sourceEpisode
-        if isCaughtUp {
+        if isFilm {
+            episode = "Film"
+        } else if isCaughtUp {
             episode = "Bis Folge \(available)"
         } else if item.isPlaceholder, item.sourceReferenceOnly == true, item.episodeHref == nil {
             // The next link is resolved on tap. A guessed episode after a season finale
@@ -495,7 +510,7 @@ struct ContinueWatchingCardInfo {
             if isCaughtUp {
                 status = "Alle verfügbaren Folgen gesehen"
             } else if item.isPlaceholder {
-                status = item.sourceReferenceOnly == true ? "Jetzt abspielen" : "Als Nächstes"
+                status = isFilm || item.sourceReferenceOnly == true ? "Jetzt abspielen" : "Als Nächstes"
             } else {
                 status = "Fortsetzen"
             }
@@ -515,7 +530,7 @@ struct ContinueWatchingCardDisplay: View {
 
     private var icon: String {
         if info.isCaughtUp { return "checkmark.circle.fill" }
-        return item.isPlaceholder ? "arrow.right.circle.fill" : "play.fill"
+        return item.isPlaceholder && !info.isFilm ? "arrow.right.circle.fill" : "play.fill"
     }
 
     var body: some View {

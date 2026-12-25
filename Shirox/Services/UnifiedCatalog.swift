@@ -152,6 +152,8 @@ struct CatalogTitle: Identifiable, Codable, Hashable, Sendable {
     var anime: Media? = nil
     var sourceHref: String? = nil
     var moduleID: String? = nil
+    var filmChannel: String? = nil
+    var durationMinutes: Int? = nil
 
     static func anime(_ media: Media) -> CatalogTitle {
         CatalogTitle(id: media.uniqueId, remoteID: media.id, kind: .anime, name: media.title.displayTitle,

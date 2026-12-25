@@ -206,6 +206,20 @@ final class AnimeModulePreferenceTests: XCTestCase {
             candidateTitle: "Dexter: Wiedererwachen", requestedTitle: nil))
     }
 
+    func testFilmSearchKeepsOnlyDistinctSourceBackedMoviesInSearchOrder() {
+        let film = CatalogTitle(id: "film-1", remoteID: 0, kind: .movie, name: "Der Film",
+                                sourceHref: "https://example.org/1", moduleID: "films")
+        let remake = CatalogTitle(id: "film-2", remoteID: 0, kind: .movie, name: "Der Film",
+                                  sourceHref: "https://example.org/2", moduleID: "films")
+        let alias = CatalogTitle(id: "alias", remoteID: 0, kind: .movie, name: "Alias",
+                                 sourceHref: film.sourceHref, moduleID: film.moduleID)
+        let metadata = CatalogTitle(id: "tmdb-1", remoteID: 1, kind: .movie, name: "Der Film")
+        let series = CatalogTitle(id: "series", remoteID: 0, kind: .series, name: "Serie",
+                                  sourceHref: "https://example.org/series", moduleID: "series")
+        let results = SearchViewModel.sourcedFilms([metadata, film, alias, film, series, remake])
+        XCTAssertEqual(results, [film, remake])
+    }
+
     func testBlockedModuleSearchExplainsSourceRestrictionWithoutClaimingPlayback() {
         let message = ModuleSearchFailure.websiteRestricted.errorDescription ?? ""
         XCTAssertTrue(message.contains("blockiert"))

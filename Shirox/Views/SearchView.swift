@@ -106,11 +106,6 @@ struct SearchView: View {
                         requestedModuleTitle = nil
                         moduleEpisodeHint = nil
                     }
-                    if new.isEmpty {
-                        vm.clearResults()
-                    } else if (vm.hasResults || vm.hasSearched) && !vm.isLoading {
-                        vm.clearResults()
-                    }
                 }
                 .onChangeOf(moduleManager.moduleReadyId) { newId in
                     guard !vm.query.isEmpty, newId != nil else { return }
@@ -176,21 +171,19 @@ struct SearchView: View {
                 historyView
             } else {
                 emptyStateView(
-                    icon: usingModule ? "puzzlepiece.extension" : "magnifyingglass",
-                    title: usingModule ? "Search via Module" : "Search Anime",
-                    subtitle: usingModule
-                        ? "Searching \(moduleManager.activeModule?.sourceName ?? "")…"
-                        : "Find any anime via \(primaryProvider.displayName)"
+                    icon: "magnifyingglass",
+                    title: "Serien, Anime und Filme",
+                    subtitle: "Gib einen Titel ein und tippe auf „Suchen“."
                 )
             }
-        } else if vm.hasResults {
+        } else if vm.hasResults || vm.filmError != nil {
             resultsView
         } else if vm.isLoading {
             loadingView
-        } else if let err = vm.errorMessage {
+        } else if let err = vm.errorMessage ?? vm.catalogError {
             emptyStateView(
                 icon: "exclamationmark.triangle",
-                title: "Something went wrong",
+                title: "Suche unvollständig",
                 subtitle: err
             )
         } else if !vm.hasResults && !vm.query.isEmpty {
@@ -336,11 +329,32 @@ struct SearchView: View {
     }
 
     // MARK: - Results: existing anime/modules plus independently indexed TV/film
+    @ViewBuilder
+    private var filmSection: some View {
+        if !vm.filmResults.isEmpty {
+            CatalogShelf(row: CatalogRow(id: "film-search", name: "Filme auf Deutsch", titles: vm.filmResults))
+        } else if vm.filmsLoading {
+            ProgressView("Filme auf Deutsch werden gesucht …")
+                .font(.caption)
+                .padding(.horizontal, 16)
+        } else if let message = vm.filmError {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(message, systemImage: "film")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button("Filmsuche wiederholen") { vm.searchFilms() }
+                    .buttonStyle(.bordered)
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+
     private var resultsView: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 18) {
+                filmSection
                 if !vm.catalogResults.isEmpty {
-                    Text("Serien und Filme").font(.title3.bold()).padding(.horizontal, 16)
+                    Text("Serien").font(.title3.bold()).padding(.horizontal, 16)
                     LazyVGrid(columns: columns, spacing: 12) {
                         ForEach(vm.catalogResults) { title in
                             NavigationLink { CatalogDetailScreen(title: title) } label: { CatalogPoster(title: title) }
@@ -358,7 +372,7 @@ struct SearchView: View {
                         .padding(.horizontal, 16)
                 }
                 if !vm.aniListResults.isEmpty || !vm.moduleResults.isEmpty {
-                    Text(usingModule ? "Streaming module" : "Anime")
+                    Text(usingModule ? (moduleManager.activeModule?.sourceName ?? "Streamingquelle") : "Anime")
                         .font(.title3.weight(.bold))
                         .padding(.horizontal, 16)
                     LazyVGrid(columns: columns, spacing: 12) {
@@ -391,10 +405,13 @@ struct SearchView: View {
                     }
                     .padding(.horizontal, 16)
                 }
-                if vm.isLoading {
+                if let message = vm.errorMessage {
+                    Text(message).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
+                }
+                if vm.primaryLoading || vm.catalogLoading {
                     HStack(spacing: 8) {
                         ProgressView()
-                        Text(usingModule ? "Searching streaming module…" : "Searching anime…")
+                        Text("Weitere Treffer werden gesucht …")
                             .font(.caption)
                     }
                     .foregroundStyle(.secondary)
@@ -413,7 +430,7 @@ struct SearchView: View {
         VStack(spacing: 12) {
             ProgressView()
                 .scaleEffect(1.2)
-            Text("Searching…")
+            Text("Suche läuft …")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }

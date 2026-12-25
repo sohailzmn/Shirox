@@ -22,6 +22,68 @@ import UIKit
 ///    Now Playing had the same problem in reverse — it published the local player's rate and
 ///    clock, so Control Center showed "paused, 0:00" over a movie the TV was happily playing.
 final class PlaybackRoutingTests: XCTestCase {
+    func testARDUsesItemIdentityAndExcludesClipsExpiredAndDuplicateFilms() throws {
+        func teaser(_ id: String, _ seconds: Int = 5400, _ expiry: String = "2099-01-01T00:00:00Z") -> [String: Any] {
+            ["id": "row-id", "longTitle": "Über den Dächern", "duration": seconds, "availableTo": expiry,
+             "links": ["target": ["href": "https://api.ardmediathek.de/pages/ard/item/" + id, "id": id]],
+             "images": ["aspect3x4": ["src": "https://example.org/poster?w={width}"]]]
+        }
+        let teasers = [teaser("right"), teaser("right"), teaser("short", 120), teaser("../bad"),
+                       teaser("old", 4500, "2000-01-01T12:00:00Z")]
+        let home = try JSONSerialization.data(withJSONObject: ["widgets": [["title": "Filme", "teasers": teasers]]])
+        let results = try JSONSerialization.data(withJSONObject: ["teasers": teasers])
+        let titles = try ARDFilms.parseRows(home, query: nil).flatMap(\.titles)
+        XCTAssertEqual(titles.count, 1)
+        let film = try XCTUnwrap(titles.first)
+        XCTAssertEqual(film.kind, .movie)
+        XCTAssertEqual(film.durationMinutes, 90)
+        XCTAssertEqual(film.poster, "https://example.org/poster?w=480")
+        XCTAssertEqual(ARDFilms.identifier(film.id), "right")
+        XCTAssertNil(ARDFilms.identifier(film.id + "?other=1"))
+        XCTAssertEqual(try ARDFilms.parseRows(results, query: "Dächern").first?.titles.first?.id, film.id)
+        XCTAssertTrue(try ARDFilms.parseRows(results, query: "Unrelated").isEmpty)
+        XCTAssertEqual(GermanFilmCatalog.merge(titles + titles, query: film.name).count, 1)
+    }
+
+    private func ardPlayer(_ override: [String: Any] = [:]) throws -> Data {
+        func variant(_ name: String, language: String = "deu", type: String = "standard") -> [String: Any] {
+            ["url": "https://example.org/" + name, "maxVResolutionPx": 720,
+             "mimeType": name.hasSuffix("mp4") ? "video/mp4" : "application/vnd.apple.mpegurl",
+             "audios": [["kind": type, "languageCode": language]]]
+        }
+        let files = [variant("english.mp4", language: "eng"), variant("ad.mp4", type: "description"),
+                     variant("film.mp4"), variant("auto.m3u8"), variant("film.mp4")]
+        var widget: [String: Any] = ["id": "right", "type": "player_ondemand",
+            "geoblocked": false, "blockedByLoginOnly": false, "blockedByFsk": false, "embeddable": true,
+            "mediaCollection": ["embedded": ["streams": [["kind": "main", "media": files]]]]]
+        widget.merge(override) { _, value in value }
+        return try JSONSerialization.data(withJSONObject: ["widgets": [widget]])
+    }
+
+    func testARDChecksItemAndPublisherRestrictions() throws {
+        for field in ["geoblocked", "blockedByLoginOnly", "blockedByFsk"] {
+            XCTAssertThrowsError(try ARDFilms.parseItem(ardPlayer([field: true]), id: "right"))
+        }
+        XCTAssertThrowsError(try ARDFilms.parseItem(ardPlayer(["embeddable": false]), id: "right"))
+        XCTAssertThrowsError(try ARDFilms.parseItem(ardPlayer(["availableTo": "2000-01-01T00:00:00Z"]), id: "right"))
+        XCTAssertThrowsError(try ARDFilms.parseItem(ardPlayer(), id: "other"))
+    }
+
+    @MainActor func testGermanFilmFallsBackWhenAdaptivePlaybackFails() async throws {
+        let options = try ARDFilms.parseItem(ardPlayer(), id: "right").streams
+        XCTAssertEqual(options.map { $0.url.lastPathComponent }, ["auto.m3u8", "film.mp4"])
+        XCTAssertTrue(options.allSatisfy { $0.audioLanguage == "de" })
+        let verified = try await GermanFilmCatalog.firstPlayable(options) {
+            if $0.url.pathExtension == "m3u8" { throw URLError(.timedOut) }
+            return true
+        }
+        XCTAssertEqual(verified.map { $0.url.lastPathComponent }, ["film.mp4"])
+        do {
+            _ = try await GermanFilmCatalog.firstPlayable(options) { _ in false }
+            XCTFail("No valid stream")
+        } catch FilmPlaybackError.connection {}
+    }
+
     @MainActor func testSourceRefreshPreservesArtworkAndLastSuccessfulRows() throws {
         let catalog = SourceCatalog()
         var title = CatalogTitle(id: "source-id", remoteID: 0, kind: .series, name: "Serie",

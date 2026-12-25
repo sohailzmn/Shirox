@@ -239,6 +239,13 @@ struct PlayerView: View {
         self.onSequelAdvanced = onSequelAdvanced
     }
 
+    // A standalone movie uses episode 1 for history only.
+    private var isCatalogFilm: Bool { currentContext?.moduleId == GermanFilmCatalog.moduleID }
+
+    private var displayedEpisodeNumber: Int? {
+        isCatalogFilm ? nil : currentContext?.sourceEpisodeNumber
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -246,7 +253,7 @@ struct PlayerView: View {
             if castManager.isConnected {
                 CastOverlayView(
                     mediaTitle: currentContext?.mediaTitle ?? currentStream.title,
-                    episodeNumber: currentContext?.episodeNumber,
+                    episodeNumber: displayedEpisodeNumber,
                     imageUrl: currentContext?.imageUrl,
                     deviceName: castManager.currentDeviceName ?? "TV",
                     isReconnecting: castManager.outcome == .reconnecting,
@@ -749,7 +756,7 @@ struct PlayerView: View {
                 Text(currentContext?.mediaTitle ?? currentStream.title)
                     .font(.title3.weight(.semibold)).foregroundStyle(.white)
                     .multilineTextAlignment(.center).lineLimit(2)
-                if let ep = currentContext?.sourceEpisodeNumber {
+                if let ep = displayedEpisodeNumber {
                     Text("Folge \(ep)").font(.subheadline).foregroundStyle(.white.opacity(0.65))
                 }
 
@@ -1080,7 +1087,7 @@ struct PlayerView: View {
                 return url.isFileURL || ["mp4", "mov", "m4v"].contains(ext)
                     ? asset : nil
             }(),
-            episodeNumber: currentContext?.episodeNumber,
+            episodeNumber: displayedEpisodeNumber,
             tvdbEpisodeTitle: tvdbEpisodeTitle,
             mediaTitle: currentContext?.mediaTitle
         )
@@ -1598,6 +1605,7 @@ struct PlayerView: View {
     }
 
     private var showNextEpisodePrompt: Bool {
+        guard !isCatalogFilm else { return false }
         let hasNext = onWatchNext != nil || onSequelNeeded != nil
         return hasNext && (showControls || PlayerChapterTiming.shouldOfferNext(
             at: currentTime, duration: duration, segments: skipSegments,
@@ -2282,10 +2290,12 @@ struct PlayerView: View {
 
     private func updateNowPlaying(player p: AVPlayer) {
         let mediaTitle = currentContext?.mediaTitle ?? currentStream.title
-        let epNumber = currentContext?.sourceEpisodeNumber
+        let epNumber = displayedEpisodeNumber
         let epTitle = tvdbEpisodeTitle ?? currentContext?.episodeTitle
         let subtitleString: String
-        if let n = epNumber {
+        if isCatalogFilm {
+            subtitleString = "Film"
+        } else if let n = epNumber {
             if let t = epTitle { subtitleString = "Episode \(n) - \(t)" }
             else { subtitleString = "Episode \(n)" }
         } else {
@@ -2788,6 +2798,9 @@ struct PlayerView: View {
     }
 
     private func loadAndAdvance(userInitiated: Bool = false) async {
+        // The end-of-item event also fires for movies with no next-episode loader.
+        // Do not look for a same-named series in local downloads.
+        guard !isCatalogFilm else { return }
         Logger.shared.log("[PlayerView] loadAndAdvance() called", type: "Debug")
 
         guard !Task.isCancelled, !isLoadingNextEpisode, !isRefetchingStream,

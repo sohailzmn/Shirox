@@ -99,7 +99,7 @@ final class PlayerPresenter: ObservableObject {
     /// resume. The content is rendered immediately; only extraction runs
     /// asynchronously, inside the same full-screen presentation.
     func presentResolvingEpisode(
-        title: String, episode: Int, artwork: String,
+        title: String, episode: Int, artwork: String, isFilm: Bool = false,
         onResolve: @escaping @MainActor () async throws -> Void,
         onChooseSource: @escaping () -> Void
     ) {
@@ -119,7 +119,8 @@ final class PlayerPresenter: ObservableObject {
                 }
             },
             onStreamsLoaded: { _, _, _, _, _ in },
-            directResolver: onResolve
+            directResolver: onResolve,
+            isFilm: isFilm
         )
         let hosting = PlayerHostingController(rootView: AnyView(content))
         hosting.modalPresentationStyle = .overFullScreen
@@ -973,7 +974,7 @@ extension CastManager: GCKRequestDelegate {
 #if os(iOS)
 @MainActor
 private final class ShiroxLaunchStatus: ObservableObject {
-    @Published var provider = "Preparing your episode"
+    @Published var provider = "Wiedergabe wird vorbereitet …"
     @Published var failed = false
     @Published var retryID = UUID()
 }
@@ -989,6 +990,7 @@ private struct ShiroxInstantPlaybackScreen: View {
     let onChooseSource: () -> Void
     let onStreamsLoaded: ([StreamResult], StreamResult?, String?, Int?, String?) -> Void
     var directResolver: (@MainActor () async throws -> Void)? = nil
+    var isFilm = false
 
     @StateObject private var state = ShiroxLaunchStatus()
     @State private var glowing = false
@@ -1030,7 +1032,7 @@ private struct ShiroxInstantPlaybackScreen: View {
                     Text(title)
                         .font(.title2.weight(.bold))
                         .lineLimit(2)
-                    Text("Folge \(episode)")
+                    Text(isFilm ? "Film" : "Folge \(episode)")
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.72))
                     if state.failed {
@@ -1041,10 +1043,10 @@ private struct ShiroxInstantPlaybackScreen: View {
                         HStack {
                             Button("Erneut versuchen") {
                                 state.failed = false
-                                state.provider = "Retrying…"
+                                state.provider = "Erneuter Versuch …"
                                 state.retryID = UUID()
                             }.buttonStyle(.borderedProminent)
-                            Button("Andere Quelle", action: onChooseSource)
+                            Button(isFilm ? "Zurück" : "Andere Quelle", action: onChooseSource)
                                 .buttonStyle(.bordered)
                         }
                     } else {

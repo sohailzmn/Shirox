@@ -44,8 +44,10 @@ struct HomeView: View {
             }
             .softScrollEdges()
             .refreshable {
+                async let films: Void = GermanFilmCatalog.shared.load(force: true)
                 await vm.reload()
                 await UnifiedCatalog.shared.load()
+                await films
                 await ContinueWatchingManager.shared.syncWithAniList()
                 await ContinueWatchingManager.shared.syncWithMAL()
             }
