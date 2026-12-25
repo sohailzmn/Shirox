@@ -132,6 +132,16 @@ final class PlayerPresenter: ObservableObject {
         top.present(hosting, animated: false)
     }
 
+    func presentFilmPortal(_ page: FilmPortalPage, saved: ContinueWatchingItem?) {
+        guard let skeleton = loadingPlayerVC, playerVC === skeleton else { return }
+        loadingPlayerVC = nil
+        skeleton.rootView = AnyView(FilmPortalPlayer(page: page, saved: saved, close: { [weak self] in
+            self?.dismissPlayer()
+        }))
+        orientationLock = .allButUpsideDown
+        UIView.performWithoutAnimation { refreshSupportedOrientations() }
+    }
+
     func presentResolvingPlayer(
         mediaId: Int?, title: String, episode: Int, artwork: String,
         alternativeTitles: [String] = [],

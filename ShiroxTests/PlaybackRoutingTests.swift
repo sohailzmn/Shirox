@@ -22,66 +22,42 @@ import UIKit
 ///    Now Playing had the same problem in reverse — it published the local player's rate and
 ///    clock, so Control Center showed "paused, 0:00" over a movie the TV was happily playing.
 final class PlaybackRoutingTests: XCTestCase {
-    func testARDUsesItemIdentityAndExcludesClipsExpiredAndDuplicateFilms() throws {
-        func teaser(_ id: String, _ seconds: Int = 5400, _ expiry: String = "2099-01-01T00:00:00Z") -> [String: Any] {
-            ["id": "row-id", "longTitle": "Über den Dächern", "duration": seconds, "availableTo": expiry,
-             "links": ["target": ["href": "https://api.ardmediathek.de/pages/ard/item/" + id, "id": id]],
-             "images": ["aspect3x4": ["src": "https://example.org/poster?w={width}"]]]
+    func testFilmPortalsPreferExactAndDirectMatches() throws {
+        func film(_ name: String, _ id: String, _ channel: String) -> CatalogTitle {
+            CatalogTitle(id: id, remoteID: 0, kind: .movie, name: name,
+                         sourceHref: id, moduleID: GermanFilmCatalog.moduleID, filmChannel: channel)
         }
-        let teasers = [teaser("right"), teaser("right"), teaser("short", 120), teaser("../bad"),
-                       teaser("old", 4500, "2000-01-01T12:00:00Z")]
-        let home = try JSONSerialization.data(withJSONObject: ["widgets": [["title": "Filme", "teasers": teasers]]])
-        let results = try JSONSerialization.data(withJSONObject: ["teasers": teasers])
-        let titles = try ARDFilms.parseRows(home, query: nil).flatMap(\.titles)
-        XCTAssertEqual(titles.count, 1)
-        let film = try XCTUnwrap(titles.first)
-        XCTAssertEqual(film.kind, .movie)
-        XCTAssertEqual(film.durationMinutes, 90)
-        XCTAssertEqual(film.poster, "https://example.org/poster?w=480")
-        XCTAssertEqual(ARDFilms.identifier(film.id), "right")
-        XCTAssertNil(ARDFilms.identifier(film.id + "?other=1"))
-        XCTAssertEqual(try ARDFilms.parseRows(results, query: "Dächern").first?.titles.first?.id, film.id)
-        XCTAssertTrue(try ARDFilms.parseRows(results, query: "Unrelated").isEmpty)
-        XCTAssertEqual(GermanFilmCatalog.merge(titles + titles, query: film.name).count, 1)
+        let first = film("Drei Städte", "nk", "Netzkino")
+        let similar = film("Drei Städte im Winter", "two", "dailyme")
+        let second = film("Drei Städte", "dm", "dailyme")
+        let result = GermanFilmCatalog.merge([similar, first, second, first], query: "drei städte")
+        XCTAssertEqual(result.map(\.id), ["dm", "nk", "two"])
     }
 
-    private func ardPlayer(_ override: [String: Any] = [:]) throws -> Data {
-        func variant(_ name: String, language: String = "deu", type: String = "standard") -> [String: Any] {
-            ["url": "https://example.org/" + name, "maxVResolutionPx": 720,
-             "mimeType": name.hasSuffix("mp4") ? "video/mp4" : "application/vnd.apple.mpegurl",
-             "audios": [["kind": type, "languageCode": language]]]
-        }
-        let files = [variant("english.mp4", language: "eng"), variant("ad.mp4", type: "description"),
-                     variant("film.mp4"), variant("auto.m3u8"), variant("film.mp4")]
-        var widget: [String: Any] = ["id": "right", "type": "player_ondemand",
-            "geoblocked": false, "blockedByLoginOnly": false, "blockedByFsk": false, "embeddable": true,
-            "mediaCollection": ["embedded": ["streams": [["kind": "main", "media": files]]]]]
-        widget.merge(override) { _, value in value }
-        return try JSONSerialization.data(withJSONObject: ["widgets": [widget]])
-    }
-
-    func testARDChecksItemAndPublisherRestrictions() throws {
-        for field in ["geoblocked", "blockedByLoginOnly", "blockedByFsk"] {
-            XCTAssertThrowsError(try ARDFilms.parseItem(ardPlayer([field: true]), id: "right"))
-        }
-        XCTAssertThrowsError(try ARDFilms.parseItem(ardPlayer(["embeddable": false]), id: "right"))
-        XCTAssertThrowsError(try ARDFilms.parseItem(ardPlayer(["availableTo": "2000-01-01T00:00:00Z"]), id: "right"))
-        XCTAssertThrowsError(try ARDFilms.parseItem(ardPlayer(), id: "other"))
-    }
-
-    @MainActor func testGermanFilmFallsBackWhenAdaptivePlaybackFails() async throws {
-        let options = try ARDFilms.parseItem(ardPlayer(), id: "right").streams
-        XCTAssertEqual(options.map { $0.url.lastPathComponent }, ["auto.m3u8", "film.mp4"])
-        XCTAssertTrue(options.allSatisfy { $0.audioLanguage == "de" })
-        let verified = try await GermanFilmCatalog.firstPlayable(options) {
-            if $0.url.pathExtension == "m3u8" { throw URLError(.timedOut) }
-            return true
-        }
-        XCTAssertEqual(verified.map { $0.url.lastPathComponent }, ["film.mp4"])
-        do {
-            _ = try await GermanFilmCatalog.firstPlayable(options) { _ in false }
-            XCTFail("No valid stream")
-        } catch FilmPlaybackError.connection {}
+    func testFilmPortalNeverRecordsTrailersOrAnotherMovie() throws {
+        let href = "https://www.dailyme.de/content/show/123-beispiel/"
+        let player = try XCTUnwrap(URL(string: "https://www.dailyme.de/content/player/123-beispiel/456-beispiel"))
+        let title = CatalogTitle(id: href, remoteID: 0, kind: .movie, name: "Beispiel",
+                                 sourceHref: href, moduleID: GermanFilmCatalog.moduleID,
+                                 filmChannel: "dailyme", durationMinutes: 90)
+        let page = FilmPortalPage(title: title, playerURL: player)
+        XCTAssertTrue(page.accepts(player))
+        XCTAssertFalse(page.accepts(try XCTUnwrap(URL(string: "https://www.dailyme.de/content/player/123-beispiel/457-other"))))
+        XCTAssertFalse(page.accepts(try XCTUnwrap(URL(string: "https://example.org/content/player/123-beispiel/456-beispiel"))))
+        XCTAssertNil(page.progress(id: UUID(), seconds: 12, duration: 30))
+        XCTAssertNil(page.progress(id: UUID(), seconds: 15, duration: 3300))
+        XCTAssertNil(page.progress(id: UUID(), seconds: .nan, duration: 5400))
+        let item = try XCTUnwrap(page.progress(id: UUID(), seconds: 556, duration: 5400))
+        XCTAssertEqual(page.position(item), 556)
+        XCTAssertTrue(item.streamUrl.isEmpty)
+        XCTAssertEqual(item.detailHref, href)
+        XCTAssertEqual(item.sourceReferenceOnly, true)
+        XCTAssertEqual(GermanFilmCatalog.title(for: item)?.id, href)
+        let other = "https://www.netzkino.de/details/beispiel"
+        let alt = FilmPortalPage(title: CatalogTitle(id: other, remoteID: 0, kind: .movie, name: title.name,
+            sourceHref: other, moduleID: GermanFilmCatalog.moduleID), playerURL: try XCTUnwrap(URL(string: other)))
+        XCTAssertTrue(alt.accepts(alt.playerURL))
+        XCTAssertNil(alt.position(item))
     }
 
     @MainActor func testSourceRefreshPreservesArtworkAndLastSuccessfulRows() throws {
@@ -474,7 +450,7 @@ final class PlaybackRoutingTests: XCTestCase {
         let title = CatalogTitle(id: "preview", remoteID: 0, kind: .movie, name: "Der letzte Sommertag",
             synopsis: "Zwei Freunde treffen sich nach vielen Jahren an einem kleinen See wieder.",
             year: "2025", sourceHref: "preview", moduleID: GermanFilmCatalog.moduleID,
-            filmChannel: "ZDF", durationMinutes: 94)
+            filmChannel: "dailyme", durationMinutes: 94)
         let size = CGSize(width: 1024, height: 768)
         let controller = UIHostingController(rootView: NavigationStack { CatalogDetailScreen(title: title) }
             .environment(\.horizontalSizeClass, .regular).preferredColorScheme(.dark))

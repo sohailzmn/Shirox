@@ -210,7 +210,7 @@ final class ContinueWatchingCardTests: XCTestCase {
     }
 
     private func filmItem(id: String = "abc") -> ContinueWatchingItem {
-        let href = "https://api.ardmediathek.de/page-gateway/pages/ard/item/" + id
+        let href = "https://www.netzkino.de/details/" + id
         return ContinueWatchingItem(
             id: UUID(), mediaTitle: "Testfilm", episodeNumber: 1,
             episodeTitle: nil, imageUrl: "", streamUrl: "",

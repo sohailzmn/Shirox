@@ -37,11 +37,31 @@ struct UnifiedHomeSections: View {
     private var rows: [CatalogRow] {
         var rows = filter == "Filme" ? [] : sources.rows
         if filter == "Alle" || filter == "Filme" {
-            rows.append(contentsOf: films.ardRows.prefix(1))
-            if !films.zdfTitles.isEmpty {
-                rows.append(CatalogRow(id: "zdf-films", name: "Filme · ZDF und 3sat", titles: films.zdfTitles))
+            if !films.dailymeTitles.isEmpty {
+                rows.append(CatalogRow(id: "dailyme", name: "dailyme · Ganze Filme", titles: Array(films.dailymeTitles.prefix(24))))
             }
-            if filter == "Filme" { rows.append(contentsOf: films.ardRows.dropFirst()) }
+            if !films.netzkinoTitles.isEmpty {
+                rows.append(CatalogRow(id: "netzkino", name: "Netzkino · Highlights und Neuheiten", titles: films.netzkinoTitles))
+            }
+            if filter == "Filme", films.dailymeTitles.count > 24 {
+                let more = films.dailymeTitles.dropFirst(24).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                let groups = Dictionary(grouping: more) { title -> String in
+                    let letter = title.name.prefix(1).uppercased().folding(options: .diacriticInsensitive, locale: .current)
+                    switch letter {
+                    case "A"..."C": return "A–C"
+                    case "D"..."F": return "D–F"
+                    case "G"..."J": return "G–J"
+                    case "K"..."M": return "K–M"
+                    case "N"..."R": return "N–R"
+                    case "S"..."T": return "S–T"
+                    case "U"..."Z": return "U–Z"
+                    default: return "0–9"
+                    }
+                }
+                for key in groups.keys.sorted() {
+                    rows.append(CatalogRow(id: "dailyme-" + key, name: "dailyme · " + key, titles: groups[key] ?? []))
+                }
+            }
         }
         let visible = rows.map { row in
             CatalogRow(id: row.id, name: row.name, titles: availability.rank(row.titles.filter { filter == "Alle" || $0.kind.label == filter }))
@@ -84,8 +104,7 @@ struct UnifiedHomeSections: View {
                         Button("Filme erneut laden") { Task { await films.load(force: true) } }
                     }.padding(.horizontal)
                 }
-                Link("ZDF und 3sat · Katalog von MediathekViewWeb",
-                     destination: URL(string: "https://mediathekviewweb.de")!)
+                Text("Kostenlose Spielfilme mit Werbung · Netzkino und dailyme")
                     .font(.caption2).foregroundStyle(.secondary).padding(.horizontal)
             }
             if visibleRows.isEmpty, filter != "Filme", !sources.loading, !films.loading {
@@ -135,7 +154,7 @@ private struct FilmArtworkFallback: View {
             LinearGradient(colors: [Color.indigo.opacity(0.65), Color.black], startPoint: .topLeading, endPoint: .bottomTrailing)
             VStack(spacing: 10) {
                 Image(systemName: "film").font(.largeTitle)
-                Text(title.filmChannel ?? "Mediathek").font(.subheadline.bold())
+                Text(title.filmChannel ?? "Film").font(.subheadline.bold())
             }.foregroundStyle(.white)
         }
     }
@@ -143,12 +162,11 @@ private struct FilmArtworkFallback: View {
 
 struct CatalogPoster: View {
     let title: CatalogTitle
-    @State private var fetchedPoster: String?
     @ObservedObject private var availability = CatalogAvailabilityStore.shared
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             GeometryReader { geometry in
-                AsyncImage(url: (title.poster ?? fetchedPoster).flatMap(URL.init(string:))) { image in image.resizable().scaledToFill() }
+                AsyncImage(url: title.poster.flatMap(URL.init(string:))) { image in image.resizable().scaledToFill() }
                 placeholder: {
                     if title.kind == .movie { FilmArtworkFallback(title: title) }
                     else { ZStack { Color.gray.opacity(0.2); Image(systemName: "play.rectangle").font(.largeTitle) } }
@@ -165,10 +183,6 @@ struct CatalogPoster: View {
             }
             Text(availability.state(title.id).label).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
         }.foregroundStyle(.primary)
-        .task(id: title.id) {
-            guard title.kind == .movie, title.poster == nil else { return }
-            fetchedPoster = await ZDFFilmSource.shared.poster(for: title)
-        }
     }
 }
 
@@ -213,12 +227,9 @@ struct CatalogDetailScreen: View {
     @State private var playTask: Task<Void, Never>?
     @State private var sourceSynopsis: String?
     @State private var sourceMetadata: ModuleJSRunner.SourceMetadata?
-    @State private var filmPoster: String?
-    @State private var filmChannel: String?
+    @State private var filmPage: FilmPortalPage?
     private var displayedTitle: CatalogTitle {
-        var value = title
-        if let filmPoster { value.poster = filmPoster; value.backdrop = filmPoster }
-        if let filmChannel { value.filmChannel = filmChannel }
+        var value = filmPage?.title ?? title
         if let sourceSynopsis { value.synopsis = sourceSynopsis }
         if let image = sourceMetadata?.image, value.poster?.isEmpty != false { value.poster = image }
         if let backdrop = sourceMetadata?.backdrop { value.backdrop = backdrop }
@@ -281,13 +292,13 @@ struct CatalogDetailScreen: View {
                         Label(watchlist.contains(title) ? "Aus Merkliste entfernen" : "Zur Merkliste hinzufügen",
                               systemImage: watchlist.contains(title) ? "checkmark" : "plus")
                     }.buttonStyle(.bordered)
-                    if let synopsis = sourceMetadata?.synopsis ?? title.synopsis ?? sourceSynopsis, !synopsis.isEmpty { Text(synopsis) }
+                    if let synopsis = displayedTitle.synopsis, !synopsis.isEmpty { Text(synopsis) }
                     else { Text("Deutsche Beschreibung nicht verfügbar.").foregroundStyle(.secondary) }
                     if let media = title.anime {
                         NavigationLink("Anime-Details und Merkliste") { AniListDetailView(mediaId: media.id, preloadedMedia: media) }
                     }
                     Button {
-                        if title.kind == .movie { AutomaticPlaybackCoordinator.shared.playFilm(displayedTitle, saved: savedItem) }
+                        if title.kind == .movie { AutomaticPlaybackCoordinator.shared.playFilm(displayedTitle, saved: savedItem, resolved: filmPage) }
                         else if let item = savedItem { AutomaticPlaybackCoordinator.shared.resume(item) }
                         else { play(episode: firstEpisode) }
                     } label: {
@@ -298,7 +309,7 @@ struct CatalogDetailScreen: View {
                     if let item = savedItem, item.totalSeconds > 0 {
                         EpisodeProgressIndicator(record: EpisodePlaybackProgress(item))
                     }
-                    Text(title.kind == .movie ? "Die Mediathek prüft die Verfügbarkeit für deine Region." :
+                    Text(title.kind == .movie ? "Wiedergabe im Originalplayer des Anbieters · Kostenlos mit Werbung" :
                         "Deutsch bevorzugt · danach deutsche, zuletzt englische Untertitel")
                         .font(.caption).foregroundStyle(.secondary)
                     if !seasons.isEmpty {
@@ -338,20 +349,13 @@ struct CatalogDetailScreen: View {
         #endif
         .task {
             if title.kind == .movie {
-                guard title.moduleID == GermanFilmCatalog.moduleID, let href = title.sourceHref else {
+                guard title.moduleID == GermanFilmCatalog.moduleID, title.sourceHref != nil else {
                     error = "Nur Katalogeintrag. Suche den Film unter „Filme auf Deutsch“."
                     return
                 }
-                if let id = ARDFilms.identifier(href) {
-                    do {
-                        let item = try await ARDFilms.item(id)
-                        sourceSynopsis = item.synopsis
-                        filmChannel = item.channel
-                    } catch let reason as FilmPlaybackError { self.error = reason.localizedDescription }
-                    catch { /* Playback retries independently of optional metadata. */ }
-                } else if title.poster == nil {
-                    filmPoster = await ZDFFilmSource.shared.poster(for: title)
-                }
+                do { filmPage = try await GermanFilmCatalog.shared.resolve(title) }
+                catch let reason as FilmPlaybackError { self.error = reason.localizedDescription }
+                catch { /* Playback retries independently of optional metadata. */ }
                 return
             }
             if let href = title.sourceHref, let bundled = BundledUnifiedSource.module {

@@ -1,3 +1,6 @@
+#if os(macOS)
+import AppKit
+#endif
 import Foundation
 import AVFoundation
 
@@ -147,48 +150,31 @@ struct AutomaticPlaybackResult {
 final class AutomaticPlaybackCoordinator {
     static let shared = AutomaticPlaybackCoordinator()
 
-    func playFilm(_ title: CatalogTitle, saved: ContinueWatchingItem? = nil) {
+    func playFilm(_ title: CatalogTitle, saved: ContinueWatchingItem? = nil, resolved: FilmPortalPage? = nil) {
         let operation: @MainActor () async throws -> Void = {
-            guard let href = title.sourceHref else { throw FilmPlaybackError.unavailable }
-            let streams: [StreamResult]
-            do {
-                streams = try await PlaybackDeadline.run(seconds: 24) {
-                    try await GermanFilmCatalog.shared.streams(for: title)
+            let page: FilmPortalPage
+            if let resolved, resolved.title.id == title.id, resolved.accepts(resolved.playerURL) {
+                page = resolved
+            } else {
+                do { page = try await GermanFilmCatalog.shared.resolve(title) }
+                catch {
+                    try Task.checkCancellation()
+                    CatalogAvailabilityStore.shared.set(id: title.id, state: .unavailable)
+                    throw (error as? FilmPlaybackError) ?? FilmPlaybackError.connection
                 }
-            } catch {
-                try Task.checkCancellation()
-                CatalogAvailabilityStore.shared.set(id: title.id, state: .unavailable)
-                throw error
             }
             try Task.checkCancellation()
-            guard let selected = streams.first else { throw FilmPlaybackError.unavailable }
-            let position = saved.flatMap { item in
-                item.moduleId == title.moduleID && item.detailHref == href ? EpisodePlaybackProgress(item).resumeSeconds : nil
-            }
-            let context = PlayerContext(mediaTitle: title.name, episodeNumber: 1, episodeTitle: nil,
-                imageUrl: title.poster ?? title.backdrop ?? "", aniListID: nil, malID: nil,
-                moduleId: GermanFilmCatalog.moduleID, totalEpisodes: 1, availableEpisodes: 1,
-                isAiring: false, resumeFrom: position, detailHref: href, episodeHref: href,
-                streamTitle: selected.title, workingDetailHref: href, thumbnailUrl: title.backdrop)
-            let refresh: StreamRefetchLoader = { _, _ in
-                try await PlaybackDeadline.run(seconds: 24) { try await GermanFilmCatalog.shared.streams(for: title) }
-            }
-            let availability = CatalogAvailabilityStore.shared
-            availability.bind(id: title.id, sourceHref: href)
-            if availability.state(title.id) != .played { availability.set(id: title.id, state: .reachable) }
             #if os(iOS)
-            PlayerPresenter.shared.presentPlayer(stream: selected, streams: streams, context: context,
-                                                 onWatchNext: nil, onStreamExpired: refresh)
+            PlayerPresenter.shared.presentFilmPortal(page, saved: saved)
             #elseif os(macOS)
-            MacPlayerWindowManager.shared.open(stream: selected, streams: streams, context: context,
-                                               onWatchNext: nil, onStreamExpired: refresh)
+            NSWorkspace.shared.open(page.playerURL)
             #endif
         }
         #if os(iOS)
         PlayerPresenter.shared.presentResolvingEpisode(title: title.name, episode: 1, artwork: title.poster ?? "",
                                                        isFilm: true, onResolve: operation, onChooseSource: {})
         #else
-        Task { do { try await operation() } catch { Logger.shared.log("[Player] Film unavailable", type: "Player") } }
+        Task { do { try await operation() } catch { Logger.shared.log("[Player] Film unavailable", type: "Error") } }
         #endif
     }
 
