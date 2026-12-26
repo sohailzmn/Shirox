@@ -199,8 +199,8 @@ private struct PortalWebView: UIViewRepresentable {
                 // Only a public HTML video with a supported audio track is eligible.
                 // No capture of media URLs or navigation into third-party frames.
                 let duration = (owner.page.historyTitle.durationMinutes ?? 0) * 60
-                let status = try? await web.callAsyncJavaScript(FilmPlaybackScripts.startMovie,
-                    arguments: ["expected": duration, "deferEnglish": owner.deferEnglish], in: nil, in: .defaultClient) as? String
+                let status = try? await FilmPlaybackScripts.run(FilmPlaybackScripts.startMovie, on: web,
+                    arguments: ["expected": duration, "deferEnglish": owner.deferEnglish], as: String.self)
                 guard !Task.isCancelled, active, web.url == url else { return }
                 playChecks += 1
                 if status == "de" || status == "en" {
@@ -261,8 +261,8 @@ private struct PortalWebView: UIViewRepresentable {
                   values.count == 2, !Task.isCancelled, active, web.url == url,
                   var record = owner.page.progress(id: id, seconds: values[0], duration: values[1]) else { return }
             if owner.language == nil {
-                let audio = try? await web.callAsyncJavaScript(FilmPlaybackScripts.selectFeatureAudio,
-                    arguments: ["seconds": values[1]], in: nil, in: .defaultClient) as? String
+                let audio = try? await FilmPlaybackScripts.run(FilmPlaybackScripts.selectFeatureAudio, on: web,
+                    arguments: ["seconds": values[1]], as: String.self)
                 guard !Task.isCancelled, active, web.url == url else { return }
                 if audio == "foreign" {
                     stop()
@@ -316,6 +316,26 @@ private struct PortalWebView: UIViewRepresentable {
 }
 
 enum FilmPlaybackScripts {
+    // The two "in:" labels select WebKit's callback API, even after "await".
+    // Always consume its Result explicitly and resume with the promised type.
+    @MainActor static func run<Value: Sendable>(_ script: String, on browser: WKWebView,
+                                                arguments: [String: Any], as: Value.Type) async throws -> Value {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Value, Error>) in
+            browser.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .defaultClient) { result in
+                switch result {
+                case .success(let value):
+                    if let typed = value as? Value {
+                        continuation.resume(returning: typed)
+                    } else {
+                        continuation.resume(throwing: FilmPlaybackError.connection)
+                    }
+                case .failure(let error):
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     static let visibleTitles = """
         Array.from(document.querySelectorAll('a[href]')).filter(a =>
             a.getClientRects().length && a.innerText.trim() && a.origin === new URL(document.baseURI).origin)

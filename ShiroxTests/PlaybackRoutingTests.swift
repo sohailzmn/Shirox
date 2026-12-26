@@ -500,6 +500,9 @@ final class PlaybackRoutingTests: XCTestCase {
             })();
             return [status, v.audioTracks.find(t => t.enabled)?.language || "-", v.paused ? "paused" : "started"];
             """
+        let response = try await FilmPlaybackScripts.run("return await Promise.resolve(language);", on: browser,
+            arguments: ["language": "en"], as: String.self)
+        XCTAssertEqual(response, "en")
         let cases: [(Int, [String], Bool, [String])] = [
             (9120, ["en","de"], false, ["de","de","started"]),
             (9120, ["de","en"], true, ["de","de","started"]),
@@ -509,10 +512,10 @@ final class PlaybackRoutingTests: XCTestCase {
             (120, ["de"], false, ["waiting","-","paused"])
         ]
         for (seconds, languages, deferEnglish, expected) in cases {
-            let result = try await browser.callAsyncJavaScript(fixture,
+            let result = try await FilmPlaybackScripts.run(fixture, on: browser,
                 arguments: ["seconds": seconds, "languages": languages, "expected": 9120, "deferEnglish": deferEnglish],
-                in: nil, in: .defaultClient)
-            XCTAssertEqual(result as? [String], expected)
+                as: [String].self)
+            XCTAssertEqual(result, expected)
         }
     }
 
