@@ -8,6 +8,7 @@ struct ThumbnailEpisodeRow: View {
     var airdate: String? = nil
     var episodeDescription: String? = nil
     var progress: Double? = nil
+    var progressDetail: EpisodePlaybackProgress? = nil
     let onTap: () -> Void
     var onMarkWatched: (() -> Void)? = nil
     var onMarkUnwatched: (() -> Void)? = nil
@@ -21,7 +22,7 @@ struct ThumbnailEpisodeRow: View {
 
     @State private var isDescriptionExpanded = false
 
-    private var isComplete: Bool { (progress ?? 0) >= 0.9 }
+    private var isComplete: Bool { (progress ?? 0) >= EpisodePlaybackProgress.watchedThreshold }
 
     private var adaptiveBackground: Color {
         #if os(iOS)
@@ -93,7 +94,7 @@ struct ThumbnailEpisodeRow: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text("Episode \(number)")
+                        Text("Folge \(number)")
                             .font(.callout.weight(.semibold))
                             .foregroundStyle(.primary)
 
@@ -113,6 +114,9 @@ struct ThumbnailEpisodeRow: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
+                    if let progressDetail { Text(progressDetail.label).font(.caption2).foregroundStyle(.secondary) }
+                    else if isComplete { Text("Gesehen").font(.caption2).foregroundStyle(.green) }
+                    else if let progress, progress > 0 { Text("\(Int(progress * 100)) % angesehen").font(.caption2).foregroundStyle(.secondary) }
 
                     if let dateText = Self.formattedAirdate(airdate) {
                         Text(dateText)

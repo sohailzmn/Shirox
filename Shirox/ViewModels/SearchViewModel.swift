@@ -18,17 +18,27 @@ enum ModuleSearchFailure: LocalizedError {
 final class SearchViewModel: ObservableObject {
     @Published var moduleResults: [SearchItem] = []
     @Published var aniListResults: [Media] = []
-    @Published var liveActionResults: [LiveActionTitle] = []
-    @Published var liveActionLoading = false
-    @Published var liveActionError: String?
-    @Published var isLoading = false
+    @Published var catalogResults: [CatalogTitle] = []
+    @Published var catalogError: String?
+    @Published private(set) var catalogLoading = false
+    @Published private(set) var filmResults: [CatalogTitle] = []
+    @Published private var catalogFilms: [CatalogTitle] = []
+    var filmListings: [CatalogTitle] { Self.unmatchedListings(catalogFilms, available: filmResults) }
+    @Published private(set) var filmsLoading = false
+    @Published private(set) var filmError: String?
+    @Published private(set) var primaryLoading = false
     @Published var errorMessage: String?
-    @Published var query = ""
+    @Published var query = "" {
+        didSet {
+            if hasSearched && query != oldValue { clearResults() }
+        }
+    }
     @Published var hasSearched = false
 
     private(set) var isUsingModule = false
     private var searchTask: Task<Void, Never>?
-    private var liveActionTask: Task<Void, Never>?
+    private var catalogTask: Task<Void, Never>?
+    private var filmTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
 
     init() {
@@ -41,21 +51,29 @@ final class SearchViewModel: ObservableObject {
     }
 
     func search(usingModule: Bool) {
-        let q = query.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { clearResults(); return }
-        searchTask?.cancel()
-        liveActionTask?.cancel()
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        clearResults()
+        guard !q.isEmpty else { return }
         isUsingModule = usingModule
         hasSearched = true
-        isLoading = true
-        errorMessage = nil
-        moduleResults = []
-        aniListResults = []
-        liveActionResults = []
-        liveActionError = nil
-        liveActionLoading = false
-        // Series and films are searched exclusively through the selected
-        // streaming module. TVmaze/Apple metadata discovery is not started.
+        primaryLoading = true
+        searchFilms()
+        catalogLoading = true
+        catalogTask = Task {
+            defer { if !Task.isCancelled { catalogLoading = false } }
+            do {
+                let titles = try await UnifiedCatalog.shared.search(q)
+                guard !Task.isCancelled else { return }
+                // Film sources and movie listings are handled separately.
+                catalogResults = CatalogAvailabilityStore.shared.rank(titles.filter { $0.kind == .series })
+            } catch CatalogError.configuration {
+                // The optional TMDB key is not needed for film or module search.
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                catalogError = "Der Serienkatalog ist momentan nicht erreichbar."
+            }
+        }
 
         searchTask = Task {
             do {
@@ -73,14 +91,15 @@ final class SearchViewModel: ObservableObject {
                         }
                         throw error
                     }
-                    if CloudflareBypassManager.shared.pendingVerificationURL != nil {
-                        CloudflareBypassManager.shared.pendingVerificationURL = nil
+                    if CloudflareBypassManager.shared.pendingVerificationURL != nil && res.isEmpty {
                         throw ModuleSearchFailure.websiteRestricted
                     }
                     if !Task.isCancelled {
                         var seen = Set<String>()
                         let deduped = res.filter { seen.insert($0.href).inserted }
-                        moduleResults = await NSFWContentFilter.shared.filter(deduped, keyword: q)
+                        let filtered = await NSFWContentFilter.shared.filter(deduped, keyword: q)
+                        guard !Task.isCancelled else { return }
+                        moduleResults = filtered
                         aniListResults = []
                     }
                 } else {
@@ -97,8 +116,60 @@ final class SearchViewModel: ObservableObject {
                 }
             }
             if !Task.isCancelled {
-                isLoading = false
+                primaryLoading = false
             }
+        }
+    }
+
+    /// Retry this source independently so a temporary failure never clears other matches.
+    func searchFilms() {
+        guard hasSearched else { return }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        filmTask?.cancel()
+        filmsLoading = true
+        filmError = nil
+        filmTask = Task {
+            defer { if !Task.isCancelled { filmsLoading = false } }
+            async let listings: Void = loadFilmListings(q)
+            do {
+                let titles = try await GermanFilmCatalog.shared.search(q) { partial in
+                    guard !Task.isCancelled else { return }
+                    filmResults = Self.sourcedFilms(partial)
+                }
+                guard !Task.isCancelled else { return }
+                filmResults = Self.sourcedFilms(titles)
+            } catch {
+                guard !Task.isCancelled else { return }
+                filmError = "Die Filmsuche ist momentan nicht erreichbar."
+            }
+            await listings
+        }
+    }
+
+    private func loadFilmListings(_ term: String) async {
+        guard let rows = try? await JustWatchFilmSource.shared.listings(query: term), !Task.isCancelled else { return }
+        catalogFilms = rows
+    }
+
+    nonisolated static func unmatchedListings(_ listings: [CatalogTitle], available: [CatalogTitle]) -> [CatalogTitle] {
+        let ids = Set(available.map(\.id))
+        return listings.filter { film in
+            !ids.contains(film.id) && !available.contains(where: {
+                film.year != nil && $0.year == film.year && $0.name.localizedCaseInsensitiveCompare(film.name) == .orderedSame
+            })
+        }
+    }
+
+    nonisolated static func sourcedFilms(_ titles: [CatalogTitle]) -> [CatalogTitle] {
+        var ids = Set<String>()
+        var links = Set<String>()
+        return titles.filter { title in
+            guard title.kind == .movie, let href = title.sourceHref, !href.isEmpty,
+                  title.moduleID?.isEmpty == false,
+                  !ids.contains(title.id), !links.contains(href) else { return false }
+            ids.insert(title.id)
+            links.insert(href)
+            return true
         }
     }
 
@@ -113,21 +184,28 @@ final class SearchViewModel: ObservableObject {
 
     func clearResults() {
         searchTask?.cancel()
-        liveActionTask?.cancel()
+        catalogTask?.cancel()
+        filmTask?.cancel()
         searchTask = nil
-        liveActionTask = nil
+        catalogTask = nil
+        filmTask = nil
         moduleResults = []
         aniListResults = []
-        liveActionResults = []
-        liveActionLoading = false
-        liveActionError = nil
-        isLoading = false
+        filmResults = []
+        catalogFilms = []
+        filmsLoading = false
+        filmError = nil
+        catalogLoading = false
+        primaryLoading = false
         errorMessage = nil
         hasSearched = false
+        catalogResults = []
+        catalogError = nil
     }
 
-    var hasResults: Bool { !moduleResults.isEmpty || !aniListResults.isEmpty || !liveActionResults.isEmpty }
-    var resultCount: Int { moduleResults.count + aniListResults.count + liveActionResults.count }
+    var isLoading: Bool { primaryLoading || catalogLoading || filmsLoading }
+    var hasResults: Bool { resultCount > 0 }
+    var resultCount: Int { catalogResults.count + moduleResults.count + aniListResults.count + filmResults.count + filmListings.count }
 }
 
 

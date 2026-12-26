@@ -182,3 +182,147 @@ final class HomeCacheStoreTests: XCTestCase {
     }
 
 }
+
+final class ContinueWatchingCardTests: XCTestCase {
+    private func item(episode: Int = 16, queued: Bool = false) -> ContinueWatchingItem {
+        ContinueWatchingItem(
+            id: UUID(), mediaTitle: "Testserie", episodeNumber: episode,
+            episodeTitle: nil, imageUrl: "", streamUrl: queued ? "" : "https://example.test/video",
+            headers: nil, subtitle: nil, streamTitle: nil,
+            aniListID: nil, malID: nil, moduleId: nil, detailHref: nil,
+            watchedSeconds: queued ? 0 : 600, totalSeconds: queued ? 0 : 1200,
+            totalEpisodes: 24, availableEpisodes: 16, isAiring: true,
+            lastWatchedAt: .now, thumbnailUrl: nil
+        )
+    }
+
+    func testCardDescribesPlaybackTargetAndProgressOnlyOnce() {
+        var saved = item()
+        saved.sourceSeason = 1
+        saved.sourceEpisode = 16
+        saved.episodeHref = "https://serienstream.to/serie/test/staffel-2/episode-6"
+        let info = ContinueWatchingCardInfo(saved)
+        XCTAssertEqual(info.episode, "Staffel 2 · Folge 6")
+        XCTAssertEqual(info.status, "10:00 von 20:00 · 50 %")
+        XCTAssertEqual(info.progress, 0.5)
+        XCTAssertEqual(info.remaining, "Noch 10 Min.")
+        XCTAssertEqual(info.accessibilityLabel, "Testserie, Staffel 2 · Folge 6, 50 Prozent, Noch 10 Minuten")
+    }
+
+    private func filmItem(id: String = "abc") -> ContinueWatchingItem {
+        let href = "https://www.netzkino.de/details/" + id
+        return ContinueWatchingItem(
+            id: UUID(), mediaTitle: "Testfilm", episodeNumber: 1,
+            episodeTitle: nil, imageUrl: "", streamUrl: "",
+            headers: nil, subtitle: nil, streamTitle: nil,
+            aniListID: nil, malID: nil, moduleId: GermanFilmCatalog.moduleID,
+            detailHref: href, episodeHref: href, watchedSeconds: 2700, totalSeconds: 5400,
+            totalEpisodes: 1, availableEpisodes: 1, isAiring: false,
+            lastWatchedAt: .now, thumbnailUrl: nil, sourceReferenceOnly: true
+        )
+    }
+
+    func testFilmCardShowsMovieProgressWithoutAnEpisodeOrNextPrompt() {
+        var saved = filmItem()
+        let info = ContinueWatchingCardInfo(saved)
+        XCTAssertTrue(info.isFilm)
+        XCTAssertFalse(info.isCaughtUp)
+        XCTAssertEqual(info.episode, "Film")
+        XCTAssertEqual(info.progress, 0.5)
+        XCTAssertEqual(info.status, "45:00 von 1:30:00 · 50 %")
+        XCTAssertEqual(info.accessibilityLabel, "Testfilm, Film, 50 Prozent, Noch 45 Minuten")
+
+        saved.watchedSeconds = 0
+        saved.totalSeconds = 0
+        let unstarted = ContinueWatchingCardInfo(saved)
+        XCTAssertEqual(unstarted.episode, "Film")
+        XCTAssertEqual(unstarted.status, "Jetzt abspielen")
+        XCTAssertNil(unstarted.progress)
+    }
+
+    @MainActor func testNativeFilmKeepsItsResumePositionAndDoesNotQueueEpisodeTwo() async throws {
+        let manager = ContinueWatchingManager.shared
+        let original = try XCTUnwrap(ProgressBackupSection().export())
+        defer {
+            manager.restore(items: original.continueWatching, watchedKeys: original.watchedKeys,
+                            watchedHrefKeys: original.watchedHrefKeys, episodeProgress: original.episodeProgress ?? [:])
+        }
+        manager.restore(items: [], watchedKeys: [], watchedHrefKeys: [])
+        var film = filmItem()
+        film.watchedSeconds = 540
+        manager.save(film)
+        let saved = try XCTUnwrap(manager.latestItem(aniListID: nil, moduleId: GermanFilmCatalog.moduleID,
+                                                     mediaTitle: film.mediaTitle, detailHref: film.detailHref))
+        XCTAssertTrue(saved.streamUrl.isEmpty)
+        XCTAssertFalse(saved.isPlaceholder)
+        XCTAssertEqual(saved.moduleId, GermanFilmCatalog.moduleID)
+        XCTAssertEqual(EpisodePlaybackProgress(saved).resumeSeconds, 540)
+        let restored = try XCTUnwrap(GermanFilmCatalog.title(for: saved))
+        XCTAssertEqual(restored.kind, .movie)
+        XCTAssertEqual(restored.sourceHref, film.detailHref)
+        XCTAssertEqual(restored.name, film.mediaTitle)
+        var remake = filmItem(id: "def")
+        manager.save(remake)
+        XCTAssertEqual(manager.items.count, 2)
+        film.watchedSeconds = film.totalSeconds
+        manager.save(film)
+        XCTAssertEqual(manager.items.map(\.detailHref), [remake.detailHref])
+        remake.watchedSeconds = remake.totalSeconds
+        manager.save(remake)
+        XCTAssertTrue(manager.items.isEmpty)
+    }
+
+    func testSeriesWithOneEpisodeKeepsItsEpisodeLabel() {
+        var saved = item(episode: 1)
+        saved.totalEpisodes = 1
+        saved.availableEpisodes = 1
+        let info = ContinueWatchingCardInfo(saved)
+        XCTAssertFalse(info.isFilm)
+        XCTAssertEqual(info.episode, "Folge 1 von 1")
+    }
+
+    func testCardSupportsOfficialEpisodeLinksAndSubMinuteRemainingTime() {
+        var saved = item()
+        saved.episodeHref = "https://www.southpark.de/folgen/test-staffel-3-ep-7"
+        saved.watchedSeconds = 1199.8
+        let info = ContinueWatchingCardInfo(saved)
+        XCTAssertEqual(info.episode, "Staffel 3 · Folge 7")
+        XCTAssertEqual(info.remaining, "Noch 1 Min.")
+        XCTAssertTrue(info.accessibilityLabel.hasSuffix("Noch eine Minute"))
+    }
+
+    func testStaleAiredCountDoesNotChangeTheEpisodeInProgress() {
+        var saved = item(episode: 22)
+        saved.totalSeconds = .infinity
+        let info = ContinueWatchingCardInfo(saved)
+        XCTAssertEqual(info.episode, "Folge 22")
+        XCTAssertFalse(info.isCaughtUp)
+        XCTAssertNil(info.progress)
+        XCTAssertNil(info.remaining)
+    }
+
+    func testCaughtUpCardChangesToNextWhenNewEpisodeAirs() {
+        var next = item(episode: 17, queued: true)
+        let caughtUp = ContinueWatchingCardInfo(next)
+        XCTAssertTrue(caughtUp.isCaughtUp)
+        XCTAssertEqual(caughtUp.episode, "Bis Folge 16")
+        XCTAssertNil(caughtUp.progress)
+        XCTAssertNil(caughtUp.remaining)
+
+        next.availableEpisodes = 17
+        let ready = ContinueWatchingCardInfo(next)
+        XCTAssertFalse(ready.isCaughtUp)
+        XCTAssertEqual(ready.episode, "Folge 17 von 17")
+        XCTAssertEqual(ready.status, "Als Nächstes")
+    }
+
+    func testQueuedSourceDoesNotInventAnEpisodeBeyondTheSeasonFinale() {
+        var next = item(episode: 11, queued: true)
+        next.sourceReferenceOnly = true
+        next.sourceSeason = 1
+        next.sourceEpisode = 11
+        XCTAssertEqual(ContinueWatchingCardInfo(next).episode, "Nächste Folge")
+        next.episodeHref = "https://serienstream.to/serie/test/staffel-2/episode-1"
+        XCTAssertEqual(ContinueWatchingCardInfo(next).episode, "Staffel 2 · Folge 1")
+    }
+}

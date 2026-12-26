@@ -36,7 +36,6 @@ struct PlayerBottomBar: View {
     /// Called when any bottom-bar menu opens, so the player can pin the controls visible.
     var onMenuOpen: () -> Void = {}
     var bottomPadding: CGFloat = 24
-    var onNextEpisodeTap: (() -> Void)? = nil
     var hasActiveSkipSegment: Bool = false
     var skipSegments: SkipSegments? = nil
     var previewAsset: AVAsset? = nil
@@ -73,7 +72,6 @@ struct PlayerBottomBar: View {
                                 .lineLimit(1)
                         }
                     }
-                    skip85Button
                 }
                 // Without this the button group wins the width contest and the title collapses
                 // to a few characters even when most of the bar is empty.
@@ -81,6 +79,7 @@ struct PlayerBottomBar: View {
 
                 Spacer(minLength: 8)
 
+                skip85Button
                 rightButtonGroup
             }
             .padding(.horizontal, isPad ? 30 : 20)
@@ -119,6 +118,8 @@ struct PlayerBottomBar: View {
         }
         .buttonStyle(.plain)
         .opacity(hasActiveSkipSegment ? 0 : 1)
+        .allowsHitTesting(!hasActiveSkipSegment)
+        .accessibilityHidden(hasActiveSkipSegment)
         .background(
             GeometryReader { proxy in
                 Color.clear.preference(
@@ -190,15 +191,6 @@ struct PlayerBottomBar: View {
             .frame(height: height)
             .padding(.horizontal, isPad ? 14 : 10)
             .contentShape(Rectangle())
-            if let onNextEpisodeTap {
-                Button(action: onNextEpisodeTap) {
-                    Image(systemName: "forward.end.fill")
-                        .font(.system(size: iconSize, weight: .medium))
-                        .foregroundStyle(.white)
-                        .frame(width: buttonWidth, height: height)
-                }
-                .buttonStyle(.plain)
-            }
         }
         .padding(.horizontal, isPad ? 6 : 4)
         .padding(.vertical, 1)

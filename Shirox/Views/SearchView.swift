@@ -84,7 +84,7 @@ struct SearchView: View {
         NavigationStack {
             mainContent
                 .background(SearchActivationObserver { vm.clearResults() })
-                .navigationTitle("Search")
+                .navigationTitle("Suche")
                 .toolbar {
                     ToolbarItem(placement: .automatic) {
                         moduleButton
@@ -105,11 +105,6 @@ struct SearchView: View {
                         requestedModuleEpisode = nil
                         requestedModuleTitle = nil
                         moduleEpisodeHint = nil
-                    }
-                    if new.isEmpty {
-                        vm.clearResults()
-                    } else if (vm.hasResults || vm.hasSearched) && !vm.isLoading {
-                        vm.clearResults()
                     }
                 }
                 .onChangeOf(moduleManager.moduleReadyId) { newId in
@@ -176,25 +171,21 @@ struct SearchView: View {
                 historyView
             } else {
                 emptyStateView(
-                    icon: usingModule ? "puzzlepiece.extension" : "magnifyingglass",
-                    title: usingModule ? "Search via Module" : "Search Anime",
-                    subtitle: usingModule
-                        ? "Searching \(moduleManager.activeModule?.sourceName ?? "")…"
-                        : "Find any anime via \(primaryProvider.displayName)"
+                    icon: "magnifyingglass",
+                    title: "Serien, Anime und Filme",
+                    subtitle: "Gib einen Titel ein und tippe auf „Suchen“."
                 )
             }
-        } else if vm.hasResults {
+        } else if vm.hasResults || vm.filmError != nil {
             resultsView
         } else if vm.isLoading {
             loadingView
-        } else if let err = vm.errorMessage {
-            emptyStateView(
-                icon: "exclamationmark.triangle",
-                title: "Something went wrong",
-                subtitle: err
-            )
         } else if !vm.hasResults && !vm.query.isEmpty {
-            ContentUnavailableView.search(text: vm.query)
+            if let err = vm.errorMessage ?? vm.catalogError {
+                emptyStateView(icon: "exclamationmark.triangle", title: "Suche unvollständig", subtitle: err)
+            } else {
+                ContentUnavailableView.search(text: vm.query)
+            }
         } else {
             resultsView
         }
@@ -275,7 +266,7 @@ struct SearchView: View {
 
             // On the subtitle step, allow playing the staged video without one.
             if !needsVideoStep {
-                Button("Play without subtitle") { playStaged(subtitle: nil) }
+                Button("Ohne Untertitel abspielen") { playStaged(subtitle: nil) }
                     .font(.subheadline)
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
@@ -336,9 +327,47 @@ struct SearchView: View {
     }
 
     // MARK: - Results: existing anime/modules plus independently indexed TV/film
+    @ViewBuilder
+    private var filmSection: some View {
+        if !vm.filmResults.isEmpty {
+            CatalogShelf(row: CatalogRow(id: "film-search",
+                name: vm.filmResults.contains(where: { $0.filmAudio == "en" }) ? "Filme auf Deutsch oder Englisch" : "Filme auf Deutsch",
+                titles: vm.filmResults))
+        } else if vm.filmsLoading {
+            ProgressView("Filme werden gesucht …")
+                .font(.caption)
+                .padding(.horizontal, 16)
+        } else if let message = vm.filmError {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(message, systemImage: "film")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button("Filmsuche wiederholen") { vm.searchFilms() }
+                    .buttonStyle(.bordered)
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+
     private var resultsView: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 18) {
+                filmSection
+                if !vm.filmListings.isEmpty {
+                    CatalogShelf(row: CatalogRow(id: "film-listings", name: "Weitere Filme", titles: vm.filmListings))
+                }
+                if !vm.catalogResults.isEmpty {
+                    Text("Serien").font(.title3.bold()).padding(.horizontal, 16)
+                    LazyVGrid(columns: columns, spacing: 12) {
+                        ForEach(vm.catalogResults) { title in
+                            NavigationLink { CatalogDetailScreen(title: title) } label: { CatalogPoster(title: title) }
+                                .buttonStyle(CardPressStyle())
+                        }
+                    }.padding(.horizontal, 16)
+                }
+                if let message = vm.catalogError {
+                    Text(message).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
+                }
                 if let moduleEpisodeHint, usingModule {
                     Label(moduleEpisodeHint, systemImage: "info.circle")
                         .font(.subheadline)
@@ -346,7 +375,7 @@ struct SearchView: View {
                         .padding(.horizontal, 16)
                 }
                 if !vm.aniListResults.isEmpty || !vm.moduleResults.isEmpty {
-                    Text(usingModule ? "Streaming module" : "Anime")
+                    Text(usingModule ? (moduleManager.activeModule?.sourceName ?? "Streamingquelle") : "Anime")
                         .font(.title3.weight(.bold))
                         .padding(.horizontal, 16)
                     LazyVGrid(columns: columns, spacing: 12) {
@@ -379,10 +408,13 @@ struct SearchView: View {
                     }
                     .padding(.horizontal, 16)
                 }
-                if vm.isLoading {
+                if let message = vm.errorMessage {
+                    Text(message).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16)
+                }
+                if vm.primaryLoading || vm.catalogLoading {
                     HStack(spacing: 8) {
                         ProgressView()
-                        Text(usingModule ? "Searching streaming module…" : "Searching anime…")
+                        Text("Weitere Treffer werden gesucht …")
                             .font(.caption)
                     }
                     .foregroundStyle(.secondary)
@@ -401,7 +433,7 @@ struct SearchView: View {
         VStack(spacing: 12) {
             ProgressView()
                 .scaleEffect(1.2)
-            Text("Searching…")
+            Text("Suche läuft …")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }
@@ -426,7 +458,7 @@ struct SearchView: View {
                         Button(role: .destructive) {
                             history.remove(query)
                         } label: {
-                            Label("Delete", systemImage: "trash")
+                            Label("Löschen", systemImage: "trash")
                         }
                         .tint(.red)
                     }
@@ -434,9 +466,9 @@ struct SearchView: View {
                 }
             } header: {
                 HStack {
-                    Text("Recent Searches")
+                    Text("Letzte Suchen")
                     Spacer()
-                    Button("Clear All") { history.clear() }
+                    Button("Alles leeren") { history.clear() }
                         .font(.caption)
                         .textCase(nil)
                 }
@@ -567,7 +599,7 @@ private struct ConditionalSearchable: ViewModifier {
     @Binding var text: String
     func body(content: Content) -> some View {
         if enabled {
-            content.searchable(text: $text, prompt: "Search anime…")
+            content.searchable(text: $text, prompt: "Serien, Anime und Filme suchen …")
         } else {
             content
         }
@@ -798,7 +830,7 @@ private struct LiveActionDetailView: View {
                     case .aired:
                         Label("Aired", systemImage: "checkmark.circle")
                     case .upcoming:
-                        Label("Upcoming", systemImage: "calendar")
+                        Label("Demnächst", systemImage: "calendar")
                     case .unknown:
                         Text("Air date unknown")
                     }

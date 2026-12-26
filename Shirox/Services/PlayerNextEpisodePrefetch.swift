@@ -23,14 +23,15 @@ enum PlayerNextEpisodePrefetch {
         remainingSeconds: Double? = nil, creditsStart: Double? = nil,
         currentTime: Double? = nil
     ) -> Bool {
-        guard hasLoader, !alreadyStarted, progress.isFinite else { return false }
+        guard hasLoader, !alreadyStarted, progress.isFinite, (0...1).contains(progress) else { return false }
         if progress >= threshold { return true }
         // The next-episode resolver runs while credits are approaching, so
         // tapping the Netflix-style Next button doesn't start from zero.
         if let remainingSeconds, remainingSeconds.isFinite,
-           remainingSeconds >= 0, remainingSeconds <= 120 { return true }
+           progress >= 0.5, remainingSeconds >= 0, remainingSeconds <= 120 { return true }
         if let creditsStart, let currentTime, creditsStart.isFinite,
-           currentTime.isFinite, currentTime >= max(0, creditsStart - 120) { return true }
+           creditsStart > 0, progress >= 0.5, currentTime.isFinite,
+           currentTime >= max(0, creditsStart - 120) { return true }
         return false
     }
 }

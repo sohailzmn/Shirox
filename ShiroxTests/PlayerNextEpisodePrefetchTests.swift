@@ -6,6 +6,12 @@ import XCTest
 /// The prefetch fires once per episode at the `watchedPercentage` threshold, but only when a
 /// next-episode loader actually exists, and never twice. This pins down exactly that.
 final class PlayerNextEpisodePrefetchTests: XCTestCase {
+    func testShortEpisodeDoesNotPrefetchItsSuccessorAtLaunch() {
+        XCTAssertFalse(PlayerNextEpisodePrefetch.shouldStart(progress: 0, threshold: 0.9,
+            hasLoader: true, alreadyStarted: false, remainingSeconds: 100, creditsStart: 93, currentTime: 0))
+        XCTAssertTrue(PlayerNextEpisodePrefetch.shouldStart(progress: 0.65, threshold: 0.9,
+            hasLoader: true, alreadyStarted: false, remainingSeconds: 35))
+    }
 
     // MARK: Fires once, at/after the threshold
 
@@ -84,9 +90,11 @@ final class PlayerNextEpisodePrefetchTests: XCTestCase {
         XCTAssertTrue(PlayerChapterTiming.shouldOfferNext(
             at: 1_340, duration: 1_425, segments: valid, hasNext: true))
         XCTAssertFalse(PlayerChapterTiming.shouldOfferNext(
-            at: 1_340, duration: 1_425, segments: credits(verified: false), hasNext: true))
+            at: 1_330, duration: 1_425, segments: credits(verified: false), hasNext: true))
         XCTAssertTrue(PlayerChapterTiming.shouldOfferNext(
-            at: 1_407, duration: 1_425, segments: nil, hasNext: true))
+            at: 1_340, duration: 1_425, segments: nil, hasNext: true))
+        XCTAssertTrue(PlayerChapterTiming.shouldOfferNext(
+            at: 1_425, duration: 1_425, segments: nil, hasNext: true))
         XCTAssertFalse(PlayerChapterTiming.shouldOfferNext(
             at: 1_410, duration: 1_425, segments: nil, hasNext: false))
     }
@@ -125,6 +133,8 @@ final class PlayerNextEpisodePrefetchTests: XCTestCase {
         XCTAssertFalse(PlayerChapterTiming.shouldAdvanceAtCreditsStart(
             at: 1_340, duration: 1_425, segments: chapters))
         XCTAssertFalse(PlayerChapterTiming.shouldOfferNext(
+            at: 1_330, duration: 1_425, segments: chapters, hasNext: true))
+        XCTAssertTrue(PlayerChapterTiming.shouldOfferNext(
             at: 1_340, duration: 1_425, segments: chapters, hasNext: true))
     }
 

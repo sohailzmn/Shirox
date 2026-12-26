@@ -1,6 +1,31 @@
 import Foundation
 import SwiftUI
 import Combine
+import JavaScriptCore
+
+/// The bundled resolver is a minimum revision for this app, including when a
+/// detail view still holds a value copied before the launch migration.
+@MainActor
+enum SourceModuleRevision {
+    static func effective(_ module: ModuleDefinition) -> ModuleDefinition {
+        if let updated = ModuleManager.shared.modules.first(where: { $0.id == module.id }),
+           updated.version.compare(module.version, options: .numeric) == .orderedDescending {
+            return updated
+        }
+        guard var bundled = BundledUnifiedSource.module, module.id == bundled.id,
+              module.version.compare(bundled.version, options: .numeric) != .orderedDescending else { return module }
+        bundled.jsonUrl = module.jsonUrl
+        return bundled
+    }
+
+    static func acceptsRemote(_ fresh: ModuleDefinition, replacing old: ModuleDefinition) -> Bool {
+        guard fresh.id == old.id else { return false }
+        if old.id == BundledUnifiedSource.module?.id {
+            return fresh.version.compare(effective(old).version, options: .numeric) == .orderedDescending
+        }
+        return fresh.version != old.version
+    }
+}
 
 /// Mirror of MangaModuleResolver's preference, for the anime side: keep the active
 /// module if it's an anime (non-manga) module, else fall back to the first anime
@@ -32,6 +57,18 @@ final class ModuleManager: ObservableObject {
     private let unifiedGermanInstalledKey = "shiroxUnifiedGermanBootstrappedV1"
     private var unifiedGermanBootstrapTask: Task<Void, Never>?
     private var didCheckUnifiedGermanThisLaunch = false
+    private var unifiedRefreshTask: Task<Void, Never>?
+    private var lastUnifiedRefresh: Date?
+
+    func refreshUnifiedGermanSourceIfNeeded() async {
+        if let task = unifiedRefreshTask { await task.value; return }
+        if let lastUnifiedRefresh, Date().timeIntervalSince(lastUnifiedRefresh) < 300 { return }
+        let task = Task { @MainActor in await self.refreshUnifiedGermanSource() }
+        unifiedRefreshTask = task
+        await task.value
+        lastUnifiedRefresh = Date()
+        unifiedRefreshTask = nil
+    }
 
     private init() {
         loadFromStorage()
@@ -53,10 +90,16 @@ final class ModuleManager: ObservableObject {
         didCheckUnifiedGermanThisLaunch = true
 
         let task = Task { @MainActor in
+            if installBundledSource() {
+                // The app and its tested resolver ship together. A remote update
+                // is optional and must never delay the first playback attempt.
+                Task { await self.refreshUnifiedGermanSourceIfNeeded() }
+                return
+            }
             // Already installed? Pick up a repaired manifest/script at launch.
             // Respect explicit user removal: do not silently reinstall it.
             if UserDefaults.standard.bool(forKey: unifiedGermanInstalledKey) {
-                await refreshUnifiedGermanSource()
+                await refreshUnifiedGermanSourceIfNeeded()
                 return
             }
             if modules.contains(where: { $0.jsonUrl == unifiedGermanURL }) {
@@ -74,6 +117,28 @@ final class ModuleManager: ObservableObject {
         unifiedGermanBootstrapTask = nil
     }
 
+    @discardableResult
+    private func installBundledSource() -> Bool {
+        guard var bundled = BundledUnifiedSource.module else { return false }
+        bundled.jsonUrl = unifiedGermanURL
+        if let index = modules.firstIndex(where: { $0.id == bundled.id || $0.jsonUrl == unifiedGermanURL }) {
+            if bundled.version.compare(modules[index].version, options: .numeric) == .orderedDescending {
+                let active = activeModule?.id == modules[index].id
+                modules[index] = bundled
+                saveToStorage()
+                if active { selectModule(bundled) }
+            }
+            return true
+        }
+        // An explicit removal remains respected across app upgrades.
+        guard !UserDefaults.standard.bool(forKey: unifiedGermanInstalledKey) else { return false }
+        modules.append(bundled)
+        UserDefaults.standard.set(true, forKey: unifiedGermanInstalledKey)
+        saveToStorage()
+        if activeModule == nil { selectModule(bundled) }
+        return true
+    }
+
     /// Refresh only the bundled unified source, not unrelated third-party
     /// modules. A cached working script remains installed if GitHub is offline.
     private func refreshUnifiedGermanSource() async {
@@ -87,14 +152,14 @@ final class ModuleManager: ObservableObject {
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { return }
             var fresh = try JSONDecoder().decode(ModuleDefinition.self, from: data)
             guard let old = modules.first(where: { $0.jsonUrl == unifiedGermanURL }),
-                  old.version != fresh.version,
+                  fresh.version.compare(old.version, options: .numeric) == .orderedDescending,
                   fresh.scriptUrl == old.scriptUrl else { return }
 
             fresh.jsonUrl = unifiedGermanURL
             await cacheAssets(for: &fresh)
             // Never replace a cached module with a manifest whose JS failed
             // to download, or re-add it after the user removed it mid-refresh.
-            guard let script = fresh.scriptContent, !script.isEmpty,
+            guard let script = fresh.scriptContent, Self.validUnifiedScript(script),
                   let index = modules.firstIndex(where: { $0.jsonUrl == unifiedGermanURL }) else { return }
             let wasActive = activeModule?.id == modules[index].id
             modules[index] = fresh
@@ -103,6 +168,16 @@ final class ModuleManager: ObservableObject {
             Logger.shared.log("[Modules] Unified German source updated to \(fresh.version)", type: "Debug")
         } catch {
             Logger.shared.log("[Modules] Unified German update skipped: \(error.localizedDescription)", type: "Debug")
+        }
+    }
+
+    static func validUnifiedScript(_ script: String) -> Bool {
+        guard !script.isEmpty, script.utf8.count < 2_000_000, let context = JSContext() else { return false }
+        context.evaluateScript(script)
+        guard context.exception == nil else { return false }
+        return ["searchResults", "extractDetails", "extractEpisodes", "extractStreamUrl", "extractCatalog"].allSatisfy {
+            let value = context.objectForKeyedSubscript($0)
+            return value?.isObject == true && context.evaluateScript("typeof " + $0 + " === 'function'")?.toBool() == true
         }
     }
 
@@ -149,6 +224,7 @@ final class ModuleManager: ObservableObject {
     // MARK: - Select Module
 
     func selectModule(_ module: ModuleDefinition) {
+        let module = SourceModuleRevision.effective(module)
         activeModule = module
         UserDefaults.standard.set(module.id, forKey: activeKey)
         
@@ -166,6 +242,7 @@ final class ModuleManager: ObservableObject {
     /// Returns false when the script failed to load. Used by flows that must
     /// call into the module immediately after switching (Continue Reading).
     func selectAndAwaitReady(_ module: ModuleDefinition) async -> Bool {
+        let module = SourceModuleRevision.effective(module)
         activeModule = module
         UserDefaults.standard.set(module.id, forKey: activeKey)
         do {
@@ -193,6 +270,7 @@ final class ModuleManager: ObservableObject {
     // MARK: - Restore Active Module on Launch
 
     func restoreActiveModule() async {
+        await ensureUnifiedGermanSource()
         guard let savedId = UserDefaults.standard.string(forKey: activeKey),
               let module = modules.first(where: { $0.id == savedId }) else { return }
         selectModule(module)
@@ -231,17 +309,24 @@ final class ModuleManager: ObservableObject {
     // MARK: - Auto-Update
 
     func checkForUpdates() async {
+        await ensureUnifiedGermanSource()
         var didUpdate = false
-        for i in modules.indices {
-            guard let jsonUrlStr = modules[i].jsonUrl,
+        for installed in modules {
+            guard let jsonUrlStr = installed.jsonUrl,
                   let jsonURL = URL(string: jsonUrlStr),
                   let (data, _) = try? await URLSession.shared.data(from: jsonURL),
                   var fresh = try? JSONDecoder().decode(ModuleDefinition.self, from: data),
-                  fresh.version != modules[i].version else { continue }
+                  SourceModuleRevision.acceptsRemote(fresh, replacing: installed) else { continue }
             fresh.jsonUrl = jsonUrlStr
             
             // Cache fresh assets
             await cacheAssets(for: &fresh)
+
+            // Network awaits allow removal or another update. Recheck the live
+            // revision and never replace a working resolver with an empty cache.
+            guard fresh.scriptContent?.isEmpty == false,
+                  let i = modules.firstIndex(where: { $0.id == installed.id }),
+                  SourceModuleRevision.acceptsRemote(fresh, replacing: modules[i]) else { continue }
             
             let wasActive = activeModule?.id == modules[i].id
             modules[i] = fresh
@@ -255,9 +340,10 @@ final class ModuleManager: ObservableObject {
 
     private func cacheAssets(for module: inout ModuleDefinition) async {
         // 1. Script
-        if let scriptURL = URL(string: module.scriptUrl) {
+        if module.scriptContent?.isEmpty != false, let scriptURL = URL(string: module.scriptUrl) {
             var request = URLRequest(url: scriptURL)
             request.timeoutInterval = 12
+            request.cachePolicy = .reloadIgnoringLocalCacheData
             if let (data, response) = try? await URLSession.shared.data(for: request),
                (response as? HTTPURLResponse)?.statusCode == 200,
                let script = String(data: data, encoding: .utf8), !script.isEmpty {

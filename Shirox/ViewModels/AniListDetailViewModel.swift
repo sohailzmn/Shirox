@@ -1,6 +1,48 @@
 import Foundation
 import Combine
 
+/// A source detail page can already hold the complete catalogue while Play
+/// returns just one season (or only a direct episode). Keep its global numbers
+/// for history and refreshes, but only when the playing episode is in that list.
+struct DetailEpisodeSequence {
+    let playing: EpisodeLink
+    let episodes: [EpisodeLink]
+
+    init(playing: EpisodeLink, displayed: [EpisodeLink], resolved: [EpisodeLink]) {
+        if let index = EpisodeNavigator.index(matching: playing.href, in: displayed) {
+            self.playing = displayed[index]
+            episodes = displayed
+        } else {
+            self.playing = playing
+            episodes = resolved.isEmpty ? [playing] : resolved
+        }
+    }
+
+    /// Parse each route once instead of searching and parsing the entire
+    /// catalogue for each row's saved position and watched badge.
+    static func index(_ episodes: [EpisodeLink]) -> [Int: [Int: EpisodeLink]] {
+        var result: [Int: [Int: EpisodeLink]] = [:]
+        for episode in episodes {
+            let season = ModuleSeasonRouting.seasonNumber(for: episode.href) ?? 1
+            let number = ModuleSeasonRouting.episodeNumber(for: episode.href) ?? Int(episode.number)
+            if result[season]?[number] == nil { result[season, default: [:]][number] = episode }
+        }
+        return result
+    }
+
+    /// Keep a tracked anime within its AniList/MAL entry. A source-only
+    /// series can continue through the next season of the same show.
+    static func next(after href: String?, number: Int, in episodes: [EpisodeLink],
+                     trackedSeason: Bool, limit: Int? = nil) -> (episode: EpisodeLink, number: Int)? {
+        guard let current = EpisodeNavigator.resolve(href: href, orNumber: number, in: episodes),
+              let step = AutomaticPlaybackCoordinator.nextResumeEpisode(
+                after: current.href, progressNumber: number, in: episodes, mayCrossSeason: !trackedSeason)
+        else { return nil }
+        if let limit, limit > 0, step.number > limit { return nil }
+        return step
+    }
+}
+
 @MainActor
 final class AniListDetailViewModel: ObservableObject {
     @Published var media: Media?
@@ -160,7 +202,7 @@ final class AniListDetailViewModel: ObservableObject {
             isAiring: media.status == "RELEASING",
             resumeFrom: resumeEpisodeNumber == currentEpNum
                 ? resumeWatchedSeconds
-                : ContinueWatchingManager.shared.items.first(where: { $0.aniListID == media.id && $0.episodeNumber == currentEpNum })?.watchedSeconds,
+                : ContinueWatchingManager.shared.episodeRecord(aniListID: media.id, moduleId: nil, mediaTitle: media.title.english ?? media.title.romaji ?? "", episodeNumber: currentEpNum)?.resumeSeconds,
             detailHref: searchResultHref,
             episodeHref: episodeActualHref,
             streamTitle: stream.title,
@@ -174,60 +216,59 @@ final class AniListDetailViewModel: ObservableObject {
                 Logger.shared.log("[AniListDetailVM] No module or working href available", type: "Error")
                 return nil
             }
-            let total = availEps ?? 0
-            // If we are at the end of what's available, don't even create the loader
-            if total > 0 && currentEpNum >= total {
-                return nil
-            }
-
-            // Anchor on the matched episode's own href: the module may number a season's
-            // episodes with an offset (S2 = 25…48) or restart from 1, so advance by list
-            // position rather than `currentEpNum + 1` (which would jump to season 1).
+            // A module may return multiple seasons in one list. The media's
+            // episode count limits this AniList entry even on later Next taps.
+            let limit = [anilistAiring, media.episodes].compactMap { $0 }.filter { $0 > 0 }.min()
+            if let limit, currentEpNum >= limit { return nil }
             var currentHref = episodeActualHref
-            var fallbackNumber = currentEpNum  // last resort if the href isn't in the list
-            // The launched context carries the AniList season-relative number, so every
-            // number this loader reports back must be in the same units.
-            let anchorAniListID = media.id
-            let anchorMALID = media.idMal
-            return { _ in
+            return { number in
                 do {
                     let runner = ModuleJSRunner()
+                    runner.allowsVerificationPrompt = false
                     try await runner.load(module: module)
-
-                    // Use the stored working href - this is the search result that was proven to work
-                    let episodes = try await runner.fetchEpisodes(url: resultHref)
-                    Logger.shared.log("[AniListDetailVM] Got \(episodes.count) episodes from stored href", type: "Debug")
-
-                    guard let step = EpisodeNavigator.next(afterHref: currentHref, in: episodes)
-                        ?? EpisodeNavigator.next(currentNumber: fallbackNumber, anchor: 0, in: episodes) else {
-                        Logger.shared.log("[AniListDetailVM] No next episode after current", type: "Error")
-                        return nil
+                    let season = currentHref.flatMap { ModuleSeasonRouting.seasonNumber(for: $0) }
+                    let episodes = try await PlaybackDeadline.run(seconds: 25) {
+                        try await runner.fetchEpisodes(url: resultHref, season: season)
                     }
-
-                    let streams = try await runner.fetchStreams(episodeUrl: step.episode.href)
-                        .sorted { $0.title < $1.title }
-                    Logger.shared.log("[AniListDetailVM] Got \(streams.count) streams for episode \(Int(step.episode.number))", type: "Debug")
-
+                    guard let step = DetailEpisodeSequence.next(after: currentHref, number: number,
+                        in: episodes, trackedSeason: true, limit: limit) else { return nil }
+                    // The coordinator already sorts verified streams by language and latency.
+                    let streams: [StreamResult]
+                    if module.isLocalPlayback || module.isJellyfin {
+                        streams = try await runner.fetchStreams(episodeUrl: step.episode.href)
+                    } else {
+                        streams = try await AutomaticPlaybackCoordinator.shared.streams(
+                            runner: runner, episodeHref: step.episode.href, legacyModule: module,
+                            preferredStreamTitle: stream.title, isResume: true)
+                    }
+                    try Task.checkCancellation()
                     guard !streams.isEmpty else { return nil }
                     currentHref = step.episode.href
-                    // fallbackNumber feeds a number-based lookup against this same module
-                    // list, so it stays in the module's own units.
-                    fallbackNumber = Int(step.episode.number)
-                    let seasonOffset = await SeasonChainMapper.shared.resolveOffset(
-                        anchorAniListID: anchorAniListID, anchorMALID: anchorMALID) ?? 0
-                    let relative = EpisodeNavigator.seasonRelativeNumber(
-                        moduleNumber: Int(step.episode.number),
-                        index: step.current + 1,
-                        in: episodes,
-                        seasonOffset: seasonOffset)
-                    Logger.shared.log("[AniListDetailVM] Next episode module #\(Int(step.episode.number)) -> season-relative \(relative) (offset \(seasonOffset))", type: "Debug")
-                    return (streams: streams, episodeNumber: relative, episodeHref: step.episode.href)
+                    return (streams: streams, episodeNumber: step.number, episodeHref: step.episode.href)
                 } catch {
                     Logger.shared.log("[AniListDetailVM] Error loading next episode: \(error)", type: "Error")
                     return nil
                 }
             }
         }()
+
+        #if os(iOS)
+        // Renew the episode currently on screen, even after several Next taps.
+        // The prefetch cursor can already be pointing one episode ahead.
+        let refresh: StreamRefetchLoader? = {
+            guard let module = ModuleManager.shared.activeModule, let original = episodeActualHref,
+                  SourceCatalogRouting.accepts(original, kind: .anime) else { return nil }
+            return { _, href in
+                guard let href, SourceCatalogRouting.accepts(href, kind: .anime),
+                      PlaybackHistoryIdentity.show(href) == PlaybackHistoryIdentity.show(original) else { return [] }
+                let runner = ModuleJSRunner()
+                try await runner.load(module: module)
+                return try await AutomaticPlaybackCoordinator.shared.streams(
+                    runner: runner, episodeHref: href, legacyModule: module,
+                    preferredStreamTitle: stream.title, isResume: true)
+            }
+        }()
+        #endif
 
         let onSequelNeeded: SequelLoader? = {
             guard
@@ -247,7 +288,8 @@ final class AniListDetailViewModel: ObservableObject {
         }()
 
         #if os(iOS)
-        PlayerPresenter.shared.presentPlayer(stream: stream, streams: pendingStreams, context: context, onWatchNext: onWatchNext, onSequelNeeded: onSequelNeeded, onSequelAdvanced: onSequelAdvanced)
+        PlayerPresenter.shared.presentPlayer(stream: stream, streams: pendingStreams, context: context,
+            onWatchNext: onWatchNext, onStreamExpired: refresh, onSequelNeeded: onSequelNeeded, onSequelAdvanced: onSequelAdvanced)
         #elseif os(macOS)
         MacPlayerWindowManager.shared.open(stream: stream, streams: pendingStreams, context: context, onWatchNext: onWatchNext, onSequelNeeded: onSequelNeeded, onSequelAdvanced: onSequelAdvanced)
         #endif
