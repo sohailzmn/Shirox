@@ -13,6 +13,10 @@ on:
         description: Probe one real AniWorld episode through native WebKit and media preflight
         type: boolean
         default: false
+      live_film_probe:
+        description: Check film lookup and advancing playback in the iOS app
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -23,6 +27,7 @@ jobs:
     runs-on: ${{ inputs.runner_image || 'macos-26-intel' }}
     env:
       SHIROX_LIVE_SOURCE_PROBE: ${{ inputs.live_source_probe && '1' || '0' }}
+      SHIROX_LIVE_FILM_PROBE: ${{ inputs.live_film_probe && '1' || '0' }}
       SIMULATOR_FAMILY: ${{ startsWith(inputs.runner_image, 'macos-15') && 'iOS-18' || 'iOS-26' }}
     timeout-minutes: 60
     steps:
@@ -76,6 +81,8 @@ jobs:
               variables = ET.SubElement(action, 'EnvironmentVariables')
           ET.SubElement(variables, 'EnvironmentVariable', key='SHIROX_LIVE_SOURCE_PROBE',
                         value=os.environ['SHIROX_LIVE_SOURCE_PROBE'], isEnabled='YES')
+          ET.SubElement(variables, 'EnvironmentVariable', key='SHIROX_LIVE_FILM_PROBE',
+                        value=os.environ['SHIROX_LIVE_FILM_PROBE'], isEnabled='YES')
           tree.write(path, encoding='UTF-8', xml_declaration=True)
           PY
       - name: Build and test actual source without legacy patches

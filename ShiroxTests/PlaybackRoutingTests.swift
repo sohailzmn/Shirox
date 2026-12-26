@@ -462,6 +462,13 @@ final class PlaybackRoutingTests: XCTestCase {
         }
     }
 
+    private var featureFilm: CatalogTitle {
+        let href = "https://www.justwatch.com/de/Film/Avengers-The-Kang-Dynasty"
+        return CatalogTitle(id: href, remoteID: 0, kind: .movie, name: "Avengers: Doomsday", year: "2026",
+                            sourceHref: href, moduleID: GermanFilmCatalog.moduleID,
+                            filmChannel: JustWatchFilmSource.listingChannel, durationMinutes: 152)
+    }
+
     @MainActor func testAutomaticFilmStartUsesGermanTrackAndRejectsTrailerInWebKit() async throws {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
@@ -482,11 +489,9 @@ final class PlaybackRoutingTests: XCTestCase {
             if let visible = try? await browser.evaluateJavaScript(FilmPlaybackScripts.visibleTitles) as? [[String]],
                !visible.isEmpty { rows = visible; break }
         }
-        let href = "https://www.justwatch.com/de/Film/Avengers-The-Kang-Dynasty"
-        let movie = CatalogTitle(id: href, remoteID: 0, kind: .movie, name: "Avengers: Doomsday", year: "2026",
-                                 sourceHref: href, moduleID: GermanFilmCatalog.moduleID, filmChannel: "JustWatch")
-        let pages = KinoXFilmSearch.candidates(rows, for: movie)
+        let pages = KinoXFilmSearch.candidates(rows, for: featureFilm)
         XCTAssertEqual(pages.map(\.title.id), ["https://kinox.fans/11-film.html"])
+        let limits = try XCTUnwrap(pages.first).runtimeRange
 
         // Simulate the video DOM only. No movie or third-party media is loaded.
         let fixture = """
@@ -509,14 +514,108 @@ final class PlaybackRoutingTests: XCTestCase {
             (9120, ["en"], true, ["defer-en","-","paused"]),
             (9120, ["en-US"], false, ["en","en-US","started"]),
             (9120, ["fr"], false, ["foreign","-","paused"]),
-            (120, ["de"], false, ["waiting","-","paused"])
+            (8500, ["en","de"], false, ["de","de","started"]),
+            (8500, ["en"], false, ["en","en","started"]),
+            (8500, [], false, ["audio","-","paused"]),
+            (8120, ["de"], false, ["runtime","-","paused"]),
+            (120, ["de"], false, ["runtime","-","paused"])
         ]
         for (seconds, languages, deferEnglish, expected) in cases {
             let result = try await FilmPlaybackScripts.run(fixture, on: browser,
-                arguments: ["seconds": seconds, "languages": languages, "expected": 9120, "deferEnglish": deferEnglish],
+                arguments: ["seconds": seconds, "languages": languages, "minimum": limits.lowerBound,
+                            "maximum": limits.upperBound, "deferEnglish": deferEnglish],
                 as: [String].self)
             XCTAssertEqual(result, expected)
         }
+    }
+
+    @MainActor func testWebKitDecodesLocalVideoAndSwitchesToGerman() async throws {
+        // Generated blue H.264 frames and two silent AAC tracks (eng default, deu).
+        // The sparse final frames give it the duration of a shorter cut. No film data.
+        let sample = try XCTUnwrap(Bundle(for: PlaybackRoutingTests.self)
+            .url(forResource: "RuntimeSample", withExtension: "mp4"))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.copyItem(at: sample, to: directory.appendingPathComponent("sample.mp4"))
+        let index = directory.appendingPathComponent("index.html")
+        try Data(#"<video controls preload="none" playsinline width="320" height="180" src="sample.mp4"></video>"#.utf8)
+            .write(to: index)
+        let rows = [["Avengers: Doomsday (2026)", "https://kinox.fans/11-film.html"]]
+        let page = try XCTUnwrap(KinoXFilmSearch.candidates(rows, for: featureFilm).first)
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let controller = UIViewController()
+        let browser = WKWebView(frame: window.bounds, configuration: config)
+        controller.view.addSubview(browser)
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { browser.stopLoading(); window.isHidden = true; window.rootViewController = nil }
+        browser.loadFileURL(index, allowingReadAccessTo: directory)
+        var result = ""
+        for _ in 0..<90 {
+            try await Task.sleep(nanoseconds: 150_000_000)
+            guard browser.url == index, !browser.isLoading else { continue }
+            result = try await FilmPlaybackScripts.start(on: browser, page: page, deferEnglish: false)
+            if result == "de" || result == "en" { break }
+        }
+        let probe = """
+            const video = document.querySelector("video");
+            return [video.currentTime, video.duration, video.videoWidth, video.paused ? 0 : 1,
+                    Array.from(video.audioTracks).findIndex(track => track.enabled)];
+            """
+        let a = try await FilmPlaybackScripts.run(probe, on: browser, arguments: [:], as: [Double].self)
+        try await Task.sleep(nanoseconds: 750_000_000)
+        let b = try await FilmPlaybackScripts.run(probe, on: browser, arguments: [:], as: [Double].self)
+        print("LOCAL_MP4 language=\(result) first=\(a) second=\(b)")
+        XCTAssertEqual(result, "de")
+        guard a.count == 5, b.count == 5 else { return XCTFail("Missing playback metrics") }
+        XCTAssertEqual(b[1], 8500, accuracy: 1)
+        XCTAssertEqual(b[2], 64)
+        XCTAssertEqual(b[3], 1)
+        XCTAssertEqual(b[4], 1, "The second audio track is German")
+        XCTAssertGreaterThan(b[0], a[0])
+        XCTAssertNotNil(page.progress(id: UUID(), seconds: b[0], duration: b[1]))
+    }
+
+    @MainActor func testLiveFilmPlaybackInApp() async throws {
+        guard ProcessInfo.processInfo.environment["SHIROX_LIVE_FILM_PROBE"] == "1" else {
+            throw XCTSkip("Live film check is opt-in.")
+        }
+        let movie = featureFilm
+        let url = try XCTUnwrap(KinoXFilmSearch.request(for: movie))
+        let state = CatalogAvailabilityStore.shared
+        let previous = state.state(movie.id)
+        state.set(id: movie.id, state: .unknown)
+        let player = MovieLookupPlayer(title: movie, searchURL: url, saved: nil, englishBackup: nil, close: {})
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 1024, height: 768))
+        window.rootViewController = UIHostingController(rootView: player)
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil; state.set(id: movie.id, state: previous) }
+        let started = Date()
+        var first: Double?
+        // The real player saves at most once per 12 s. Require two fresh samples,
+        // not a successful HTTP response, a catalogue hit or an old history item.
+        for _ in 0..<160 {
+            try await Task.sleep(nanoseconds: 500_000_000)
+            if state.state(movie.id) == .unavailable {
+                throw XCTSkip("LIVE_FILM unavailable in the app. No playback verified. See FILM_LOOKUP.")
+            }
+            guard state.state(movie.id) == .played,
+                  let item = ContinueWatchingManager.shared.latestItem(aniListID: nil, moduleId: movie.moduleID,
+                      mediaTitle: movie.name, detailHref: movie.sourceHref),
+                  item.lastWatchedAt >= started, item.detailHref == movie.sourceHref, item.filmYear == movie.year,
+                  let audio = item.audioLanguage, ["de", "en"].contains(audio) else { continue }
+            if let first, item.watchedSeconds > first + 1 {
+                print("LIVE_FILM verified language=\(audio) seconds=\(first)->\(item.watchedSeconds) duration=\(item.totalSeconds)")
+                return
+            }
+            if first == nil { first = item.watchedSeconds }
+        }
+        XCTFail("LIVE_FILM unable to verify advancing playback in the app.")
     }
 
     @MainActor func testGermanFilmDetailSnapshot() async throws {

@@ -335,7 +335,20 @@ final class GermanFilmCatalog: ObservableObject {
     }
 }
 
-enum FilmLookupIssue { case missing, englishOnly, denied }
+enum FilmLookupIssue: Int {
+    case missing, englishOnly, noPlayer, runtime, audio, stalled, denied
+
+    var message: String {
+        switch self {
+        case .missing, .englishOnly: return "Kein Hauptfilm auf Deutsch oder Englisch gefunden."
+        case .noPlayer: return "Filmseite gefunden. Sie stellt Shirox keinen direkt abspielbaren Player bereit."
+        case .runtime: return "Die Videolänge passt nicht zum ausgewählten Hauptfilm."
+        case .audio: return "Der Player meldet keine erkennbare deutsche oder englische Tonspur."
+        case .stalled: return "Der Film wurde gefunden, aber die Wiedergabe startet nicht."
+        case .denied: return "KinoX hat den Zugriff auf diesen Film abgelehnt."
+        }
+    }
+}
 
 struct FilmPortalPage: Sendable {
     let title: CatalogTitle
@@ -345,6 +358,18 @@ struct FilmPortalPage: Sendable {
     var historyTitle: CatalogTitle { requestedTitle ?? title }
 
     var isKinoX: Bool { title.filmChannel == "KinoX" }
+
+    // Both the WebKit start check and history must accept the same edition.
+    // A matched article inherits the catalogue time, not an actual runtime.
+    // Allow shorter credits or different cuts only after verifying its identity.
+    var runtimeRange: ClosedRange<Double> {
+        let limits = 2700.0...21600.0
+        guard let minutes = title.durationMinutes ?? historyTitle.durationMinutes,
+              (45...360).contains(minutes) else { return limits }
+        let expected = Double(minutes) * 60
+        let tolerance = isKinoX && accepts(playerURL) ? min(720, max(360, expected * 0.08)) : 360
+        return max(limits.lowerBound, expected - tolerance)...min(limits.upperBound, expected + tolerance)
+    }
 
     /// An English-only match may be replayed once after all other German
     /// candidates are exhausted. A denied host is never tried again.
@@ -387,10 +412,8 @@ struct FilmPortalPage: Sendable {
     }
 
     func progress(id: UUID, seconds: Double, duration: Double) -> ContinueWatchingItem? {
-        guard seconds.isFinite, duration.isFinite, (2700...21600).contains(duration),
+        guard seconds.isFinite, duration.isFinite, runtimeRange.contains(duration),
               seconds > 0, seconds <= duration, let href = historyTitle.sourceHref else { return nil }
-        if let minutes = title.durationMinutes ?? historyTitle.durationMinutes, minutes >= 45,
-           abs(Double(minutes) * 60 - duration) > 360 { return nil }
         var record = ContinueWatchingItem(id: id, mediaTitle: historyTitle.name, episodeNumber: 1,
             episodeTitle: nil, imageUrl: historyTitle.poster ?? title.poster ?? title.backdrop ?? "", streamUrl: "",
             headers: nil, subtitle: nil, streamTitle: title.filmChannel, aniListID: nil, malID: nil,

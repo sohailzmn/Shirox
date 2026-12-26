@@ -184,6 +184,24 @@ final class JustWatchFilmSourceTests: XCTestCase {
         return FilmPortalPage(title: film, playerURL: URL(string: address)!)
     }
 
+    func testSelectedCutAndHistoryShareTheSameRuntimeLimits() throws {
+        let rows = [["Avengers: Doomsday (2026)", "https://kinox.fans/11-beispiel.html"]]
+        let page = try XCTUnwrap(KinoXFilmSearch.candidates(rows, for: requestedFilm).first)
+        XCTAssertEqual(page.runtimeRange, 8400...9840)
+        let saved = try XCTUnwrap(page.progress(id: UUID(), seconds: 70, duration: 8500))
+        XCTAssertEqual(saved.totalSeconds, 8500)
+        XCTAssertEqual(saved.detailHref, requestedFilm.id)
+        XCTAssertEqual(saved.filmYear, "2026")
+        for duration in [45.0, 2699, 8120, 8399, 9841, 21601, .infinity, .nan] {
+            XCTAssertNil(page.progress(id: UUID(), seconds: 10, duration: duration))
+        }
+        XCTAssertNil(alternate(minutes: 152).progress(id: UUID(), seconds: 70, duration: 8500))
+        var shortFeature = requestedFilm
+        shortFeature.durationMinutes = 46
+        let short = try XCTUnwrap(KinoXFilmSearch.candidates(rows, for: shortFeature).first)
+        XCTAssertEqual(short.runtimeRange, 2700...3120)
+    }
+
     func testEnglishWaitsForGermanAndRemainsAvailableOnDenial() throws {
         let pages = KinoXFilmSearch.candidates([
             ["Avengers: Doomsday (2026)", "https://kinox.fans/11-beispiel-english.html"],
