@@ -46,6 +46,7 @@ enum Smoke {
             catch { print("ORBIT_SMOKE Could not save results: \(error)") }
         }
         let filters = Filters.shared
+        check((StartBackground.photo?.size.width ?? 0) > 1000, "Start page photo decoded from the installed bundle")
         filters.start()
         let ready = await wait(50) { filters.ready || filters.message.contains("nicht geladen") }
         check(ready && filters.ready && filters.lists.count == 2 && filters.hosts.count >= 3000,

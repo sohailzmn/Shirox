@@ -78,12 +78,19 @@ struct OrbitLogo: View {
 }
 
 struct StartBackground: View {
+    static let photo: UIImage? = {
+        guard let path = Bundle.main.path(forResource: "Alps", ofType: "jpg") else { return nil }
+        return UIImage(contentsOfFile: path)
+    }()
+
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                Image("Alps.jpg").resizable().scaledToFill()
-                    .frame(width: geo.size.width, height: geo.size.height).clipped()
-                LinearGradient(colors: [.black.opacity(0.17), .black.opacity(0.29), Color.night.opacity(0.11), .black.opacity(0.64)],
+                if let photo = Self.photo {
+                    Image(uiImage: photo).resizable().scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height).clipped()
+                }
+                LinearGradient(colors: [.black.opacity(0.13), .black.opacity(0.32), Color.night.opacity(0.16), .black.opacity(0.6)],
                                startPoint: .top, endPoint: .bottom)
             }
         }.ignoresSafeArea().allowsHitTesting(false)
@@ -209,7 +216,7 @@ struct Browser: View {
                 Tool(filters.ready ? "checkmark.shield.fill" : "shield", "Schutz") { panel = .protection }
                 .foregroundColor(filters.ready ? .orbit : .orange)
             }
-            TextField("", text: $address, prompt: Text("Suchen oder Adresse eingeben").foregroundColor(.white.opacity(0.82)))
+            TextField("", text: $address, prompt: Text("Suchen oder Adresse eingeben").foregroundColor(.white.opacity(0.9)))
                 .font(.system(size: 16)).textInputAutocapitalization(.never).autocorrectionDisabled()
                 .keyboardType(.webSearch).submitLabel(.go).focused($focused)
                 .onSubmit {
@@ -357,7 +364,7 @@ struct Browser: View {
                 .shadow(color: .black.opacity(0.20), radius: 12, y: 6)
                 Text(name).font(.system(size: 14, weight: .medium)).lineLimit(1)
                     .shadow(color: .black.opacity(0.9), radius: 4, y: 1)
-            }.frame(width: 96)
+            }.frame(width: 100)
         }.buttonStyle(.plain)
     }
 
