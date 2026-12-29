@@ -48,16 +48,16 @@ jobs:
           xcrun simctl install "$SIM" OrbitBrowser/build/Simulator/Orbit.app
           base="$(xcrun simctl get_app_container "$SIM" com.ahmad.orbit data)"
           xcrun simctl launch "$SIM" com.ahmad.orbit --home
-          sleep 9
+          sleep 15
           xcrun simctl io "$SIM" screenshot OrbitBrowser/build/results/home.png
           xcrun simctl terminate "$SIM" com.ahmad.orbit || true
-          xcrun simctl launch --stdout="$RUNNER_TEMP/orbit.log" --stderr="$RUNNER_TEMP/orbit.err" "$SIM" com.ahmad.orbit
+          xcrun simctl launch "$SIM" com.ahmad.orbit
           for i in {1..120}; do
             if test -s "$base/Library/Caches/smoke.txt"; then break; fi
             sleep 1
           done
+          sleep 2
           xcrun simctl io "$SIM" screenshot OrbitBrowser/build/results/player.png
-          tail -50 "$RUNNER_TEMP/orbit.err" || true
           cp "$base/Library/Caches/smoke.txt" OrbitBrowser/build/results/smoke.txt
           cat OrbitBrowser/build/results/smoke.txt
           grep -x PASS OrbitBrowser/build/results/smoke.txt

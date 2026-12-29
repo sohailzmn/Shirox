@@ -1,25 +1,31 @@
 #if ORBIT_SMOKE && targetEnvironment(simulator)
 import Foundation
 import WebKit
+import UIKit
 
 @MainActor
 enum Smoke {
     // Keep the entire fixture on this simulator. The base URL gives the local
     // document a real episode path without making a request to the site.
-    private static let page = URL(string: "https://aniworld.to/anime/stream/test/staffel-1/episode-1")!
-    private static let second = URL(string: "https://aniworld.to/anime/stream/test/staffel-1/episode-2")!
+    private static let page = URL(string: "https://aniworld.to/anime/stream/nachthimmel/staffel-1/episode-1")!
+    private static let second = URL(string: "https://aniworld.to/anime/stream/nachthimmel/staffel-1/episode-2")!
     private static let fixture = """
         <!doctype html><html lang="de"><head>
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta http-equiv="x-dns-prefetch-control" content="off">
-        <title>Orbit Test</title>
+        <title>Nachthimmel</title>
         <style>body{background:#121721;color:white;font:16px sans-serif}a{color:#8edbff}</style>
         </head><body>
-        <h1>Test</h1>
+        <h1>Nachthimmel</h1>
         <div id="ad" class="ad-slot">Werbung</div>
-        <video playsinline muted id="sample" width="300" height="180" preload="auto"></video>
-        <p><a id="next" rel="next" href="/anime/stream/test/staffel-1/episode-2">Nächste Folge</a></p>
-        <a hidden href="/anime/stream/test/staffel-1/episode-3">Ausgeblendet</a>
+        <div class="plyr">
+            <video playsinline muted controls id="sample" width="300" height="180" preload="auto"></video>
+            <div class="plyr__controls">
+                <button class="plyr__control" data-plyr="fullscreen" aria-label="Vollbild">Vollbild</button>
+            </div>
+        </div>
+        <p><a id="next" rel="next" href="/anime/stream/nachthimmel/staffel-1/episode-2">Nächste Folge</a></p>
+        <a hidden href="/anime/stream/nachthimmel/staffel-1/episode-3">Ausgeblendet</a>
         </body></html>
         """
 
@@ -54,6 +60,11 @@ enum Smoke {
         let loaded = await wait(10) { web.url == page && !web.isLoading && tab.episode?.number == 1 }
         check(loaded, "Episode loaded \(web.url?.absoluteString ?? "nil") \(tab.failure ?? "")")
         guard loaded else { return }
+        if let scene = web.window?.windowScene {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { error in
+                print("Simulator orientation unchanged: \(error)")
+            }
+        }
         let found = await wait(3) { tab.next == second }
         check(found, "Next episode \(tab.next?.absoluteString ?? "nil")")
 
@@ -114,6 +125,29 @@ enum Smoke {
             check(connected && advanced, "Video bridge \(start) -> \(tab.position), duration \(tab.duration)")
             let intro = tab.skip
             check(intro?.kind == "intro" && intro?.end == 12, "Declared intro \(String(describing: intro))")
+            // A programmatic click must never gain the privileges of a trusted
+            // tap. Exercise its production player entry point explicitly below.
+            let button = try await evaluate("""
+                const button = document.querySelector("button[data-plyr=fullscreen]");
+                if (!button?.getClientRects().length) return "hidden";
+                button.dispatchEvent(new MouseEvent("click", {bubbles:true, cancelable:true, composed:true}));
+                return "visible";
+                """, on: web)
+            try await Task.sleep(nanoseconds: 300_000_000)
+            check(button == "visible" && !tab.expanded, "Untrusted website fullscreen request ignored")
+            let request = try await evaluate("return String(globalThis.orbitPlayer.enterFullscreen());", on: web)
+            let entered = await wait(4) { tab.expanded }
+            check(entered, "Orbit fullscreen bridge \(request)")
+            let full = try await viewport(web, expanded: true)
+            check(full.hasPrefix("ok "), "Inline fullscreen \(full)")
+            tab.setRate(1.5)
+            let rateChanged = await wait(3) { abs(tab.rate - 1.5) < 0.01 }
+            let rate = try await evaluate("return String(document.querySelector('video').playbackRate);", on: web)
+            check(rateChanged && Double(rate) == 1.5 && tab.expanded, "Fullscreen playback rate \(rate)")
+            if tab.playing { tab.toggle() }
+            let paused = await wait(3) { !tab.playing }
+            let pauseState = try await evaluate("return String(document.querySelector('video').paused);", on: web)
+            check(paused && pauseState == "true" && tab.expanded, "Fullscreen pause")
             if let intro, intro.end == 12 {
                 tab.seek(intro.end)
                 try await Task.sleep(nanoseconds: 750_000_000)
@@ -122,12 +156,51 @@ enum Smoke {
                     return video.videoWidth + "/" + video.currentTime;
                     """, on: web)
                 let values = metrics.split(separator: "/").compactMap { Double($0) }
-                check(values.count == 2 && values[0] > 0 && values[1] >= 11.9, "Decoded width/seek time \(metrics)")
+                check(tab.expanded && values.count == 2 && values[0] > 0 && abs(values[1] - intro.end) < 0.2,
+                      "Decoded width/fullscreen seek time \(metrics)")
                 tab.save()
                 let saved = tab.library.visits.first { $0.url == page }
                 check(saved?.next == second && (saved?.current ?? 0) >= 11.9, "Saved episode and next link")
             }
+            if tab.expanded { tab.enlarge() }
+            let exited = await wait(4) { !tab.expanded }
+            let restored = try await viewport(web, expanded: false)
+            check(exited && restored.hasPrefix("ok "), "Page player restored \(restored)")
+
+            // Leave an actual paused frame and the chapter control on screen for CI.
+            tab.setRate(1)
+            tab.seek(4)
+            let reset = await wait(3) { abs(tab.position - 4) < 0.2 && abs(tab.rate - 1) < 0.01 }
+            if !tab.expanded { tab.enlarge() }
+            let returned = await wait(4) { tab.expanded && !tab.playing && tab.skip?.kind == "intro" }
+            let final = try await viewport(web, expanded: true)
+            let frame = try await evaluate("""
+                const video = document.querySelector("video");
+                return String(video.paused && video.readyState >= 2 && Math.abs(video.currentTime - 4) < 0.2);
+                """, on: web)
+            check(reset && returned && frame == "true" && final.hasPrefix("ok "),
+                  "Paused intro at \(tab.position)s, \(final)")
         } catch { check(false, "Video probe \(error)") }
+    }
+
+    private static func viewport(_ web: WKWebView, expanded: Bool) async throws -> String {
+        // SwiftUI changes the web view's bounds after the bridge replies.
+        try await Task.sleep(nanoseconds: 650_000_000)
+        return try await evaluate("""
+            const video = document.getElementById("sample");
+            const rect = video.getBoundingClientRect();
+            const native = !!(document.fullscreenElement || document.webkitFullscreenElement ||
+                video.webkitDisplayingFullscreen || video.webkitPresentationMode === "fullscreen");
+            const covers = Math.abs(rect.left) <= innerWidth * .05 && Math.abs(rect.top) <= innerHeight * .05 &&
+                Math.abs(rect.width - innerWidth) <= innerWidth * .05 &&
+                Math.abs(rect.height - innerHeight) <= innerHeight * .05;
+            const normal = Math.abs(rect.width - 300) <= 1 && Math.abs(rect.height - 180) <= 1;
+            const ok = !native && (expanded ? covers && !video.controls : normal && video.controls);
+            return (ok ? "ok " : "unexpected ") + JSON.stringify({
+                rect:[rect.left,rect.top,rect.width,rect.height],
+                viewport:[innerWidth,innerHeight], native, controls:video.controls
+            });
+            """, on: web, arguments: ["expanded": expanded])
     }
 
     private static func wait(_ seconds: Int, until test: () -> Bool) async -> Bool {

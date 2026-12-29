@@ -27,6 +27,14 @@ private final class Bridge: NSObject, WKScriptMessageHandler {
     @Published var position = 0.0
     @Published var audio = ""
     @Published var expanded = false
+    @Published var rate = 1.0
+    @Published var muted = false
+    @Published var buffering = false
+    @Published var captions = false
+    @Published var canCaption = false
+    @Published var canPiP = false
+    @Published var pip = false
+    @Published var filled = false
     @Published var manualResume: Double?
     @Published var cues: [SkipRange] = []
     private var nativeCues: [SkipRange] = []
@@ -35,6 +43,10 @@ private final class Bridge: NSObject, WKScriptMessageHandler {
     private var chapterKey: String?
     private var chapterRequest: Task<Void, Never>?
     private var playerFrame: WKFrameInfo?
+    private var childFrames = [WKFrameInfo]()
+    private var presentationID = UUID()
+    private var entering = false
+    private var continueInPlayer: String?
     private var lastSave = Date.distantPast
     private var lastPlaying = Date.distantPast
     private var hideNotice: Task<Void, Never>?
@@ -53,10 +65,9 @@ private final class Bridge: NSObject, WKScriptMessageHandler {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = .all
         #if ORBIT_SMOKE && targetEnvironment(simulator)
         config.mediaTypesRequiringUserActionForPlayback = []
-        #else
-        config.mediaTypesRequiringUserActionForPlayback = .all
         #endif
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         let bridge = Bridge()
@@ -136,6 +147,7 @@ private final class Bridge: NSObject, WKScriptMessageHandler {
         guard permitted(url, from: nil, direct: true, main: true) else { reject(); return }
         initial = url
         guard ready else { notify(Filters.shared.message); return }
+        continueInPlayer = expanded && url == next ? Episode.parse(url)?.key : nil
         resetPlayer()
         episode = nil
         location = url
@@ -279,6 +291,7 @@ private final class Bridge: NSObject, WKScriptMessageHandler {
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed(error) }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error) }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        resetPlayer()
         loading = false; failure = "Der Tab wurde beendet. Bitte lade die Seite erneut."
     }
     private func failed(_ error: Error) {
@@ -296,6 +309,7 @@ private final class Bridge: NSObject, WKScriptMessageHandler {
 
     private func resetPlayer() {
         save()
+        leavePlayer()
         navID = UUID()
         pendingAutoNext?.cancel()
         chapterRequest?.cancel()
@@ -303,6 +317,14 @@ private final class Bridge: NSObject, WKScriptMessageHandler {
         malID = nil
         next = nil
         playerFrame = nil
+        childFrames.removeAll()
+        rate = 1
+        muted = false
+        buffering = false
+        captions = false
+        canCaption = false
+        canPiP = false
+        pip = false
         observedLink = nil
         nativeCues = []
         onlineCues = []
@@ -330,7 +352,15 @@ private final class Bridge: NSObject, WKScriptMessageHandler {
               let ep = Episode.parse(current), committed?.host == current.host else { return }
         if ep.key != episode?.key { commit(current) }
         if type == "ready", !frame.isMainFrame, frame.securityOrigin.protocol == "https" {
+            if childFrames.count >= 48 { childFrames.removeFirst() }
+            childFrames.append(frame)
             web.evaluateJavaScript("globalThis.orbitPlayer?.activate()", in: frame, in: .defaultClient) { _ in }
+            return
+        }
+        if type == "fullscreen", let value = info["expanded"] as? Bool,
+           let playerFrame, playerFrame.isMainFrame == frame.isMainFrame,
+           playerFrame.securityOrigin.host == frame.securityOrigin.host {
+            if value { enterPlayer() } else { leavePlayer() }
             return
         }
         if type == "page", frame.isMainFrame {
@@ -356,6 +386,14 @@ private final class Bridge: NSObject, WKScriptMessageHandler {
         playing = active
         duration = length
         position = seconds
+        if let speed = (info["rate"] as? NSNumber)?.doubleValue, speed.isFinite { rate = speed }
+        muted = info["muted"] as? Bool == true
+        buffering = info["buffering"] as? Bool == true
+        captions = info["captions"] as? Bool == true
+        canCaption = info["hasCaptions"] as? Bool == true
+        canPiP = info["canPiP"] as? Bool == true
+        pip = info["pip"] as? Bool == true
+        if active, continueInPlayer == ep.key { continueInPlayer = nil; enterPlayer() }
         audio = String((info["language"] as? String ?? "").prefix(6))
         if let values = info["segments"] as? [[String:Any]] {
             nativeCues = values.prefix(20).compactMap { row in
@@ -431,8 +469,97 @@ private final class Bridge: NSObject, WKScriptMessageHandler {
         command("seek(\(target))") { [weak self] in self?.position = target }
     }
     func toggle() { command("toggle()") }
+    func setRate(_ value: Double) {
+        guard (0.5...2).contains(value) else { return }
+        command("setRate(\(value))") { [weak self] in self?.rate = value }
+    }
+    func toggleMute() {
+        let value = !muted
+        command("setMuted(\(value))") { [weak self] in self?.muted = value }
+    }
+    func toggleCaptions() {
+        let value = !captions
+        command("setCaptions(\(value))") { [weak self] in self?.captions = value }
+    }
+    func togglePiP() { command("togglePiP()") }
+    func toggleFill() {
+        let value = !filled
+        command(value ? "setFit('cover')" : "setFit('contain')") { [weak self] in self?.filled = value }
+    }
     func enlarge() {
-        let value = !expanded
-        command("setExpanded(\(value))") { [weak self] in self?.expanded = value }
+        if expanded || entering { leavePlayer() } else { enterPlayer() }
+    }
+
+    // Keep the original web player in place. Each frame can only resize its
+    // own document. The token links a child to its parent for this tap only.
+    private func prepareFrames(_ token: String, completion: @escaping () -> Void) {
+        let pending = DispatchGroup()
+        let script = "globalThis.orbitPlayer?.armFullscreen('\(token)')"
+        for frame in [nil as WKFrameInfo?] + childFrames.map({ Optional($0) }) {
+            pending.enter()
+            web.evaluateJavaScript(script, in: frame, in: .defaultClient) { _ in pending.leave() }
+        }
+        pending.notify(queue: .main, execute: completion)
+    }
+
+    private func enterPlayer() {
+        guard let frame = playerFrame, !expanded, !entering, !pip, duration > 0 else { return }
+        entering = true
+        let id = UUID()
+        presentationID = id
+        let token = id.uuidString
+        let enter = { [weak self] in
+            guard let self, self.presentationID == id else { return }
+            let script = "globalThis.orbitPlayer?.setExpanded(true,'\(token)')"
+            self.web.evaluateJavaScript(script, in: frame, in: .defaultClient) { [weak self] result in
+                guard let self, self.presentationID == id else { return }
+                guard case let .success(value) = result, value as? Bool == true else {
+                    self.leavePlayer()
+                    self.notify("Vollbild ist für diesen Player gerade nicht verfügbar.")
+                    return
+                }
+                self.entering = false
+                self.web.scrollView.isScrollEnabled = false
+                self.web.scrollView.contentInsetAdjustmentBehavior = .never
+                self.expanded = true
+                if !frame.isMainFrame { self.verifyContainer(id) }
+            }
+        }
+        if frame.isMainFrame { enter() } else { prepareFrames(token, completion: enter) }
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard let self, self.entering, self.presentationID == id else { return }
+            self.leavePlayer()
+            self.notify("Der Player reagiert gerade nicht.")
+        }
+    }
+
+    private func verifyContainer(_ id: UUID) {
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            guard let self, self.expanded, self.presentationID == id else { return }
+            self.web.evaluateJavaScript("globalThis.orbitPlayer?.isExpanded()", in: nil, in: .defaultClient) { [weak self] result in
+                guard let self, self.presentationID == id, self.expanded else { return }
+                if case let .success(value) = result, value as? Bool == true { return }
+                self.leavePlayer()
+                self.notify("Der eingebettete Player lässt sich nicht vergrößern.")
+            }
+        }
+    }
+
+    func leavePlayer() {
+        guard expanded || entering else { return }
+        presentationID = UUID()
+        entering = false
+        expanded = false
+        filled = false
+        web.scrollView.isScrollEnabled = true
+        web.scrollView.contentInsetAdjustmentBehavior = .automatic
+        if let frame = playerFrame {
+            web.evaluateJavaScript("globalThis.orbitPlayer?.setExpanded(false)", in: frame, in: .defaultClient) { _ in }
+        }
+        for frame in [nil as WKFrameInfo?] + childFrames.map({ Optional($0) }) {
+            web.evaluateJavaScript("globalThis.orbitPlayer?.armFullscreen(false)", in: frame, in: .defaultClient) { _ in }
+        }
     }
 }

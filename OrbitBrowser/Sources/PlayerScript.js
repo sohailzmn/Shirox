@@ -74,6 +74,7 @@
 
     // Make each initial choice once. A later manual change belongs to the viewer.
     const audioChosen = new WeakSet(), captionsChosen = new WeakSet();
+    const subtitlesFor = video => Array.from(video.textTracks || []).filter(t => ['subtitles', 'captions'].includes(t.kind));
     function selectTracks(video) {
         const tracks = Array.from(video.audioTracks || []);
         if (tracks.length && !audioChosen.has(video)) {
@@ -85,7 +86,7 @@
         }
         const active = language(tracks.find(t => t.enabled));
         if (active && active !== 'de' && !captionsChosen.has(video)) {
-            const subtitles = Array.from(video.textTracks || []).filter(t => ['subtitles', 'captions'].includes(t.kind));
+            const subtitles = subtitlesFor(video);
             const german = subtitles.find(t => language(t) === 'de');
             if (subtitles.some(t => t.mode === 'showing')) captionsChosen.add(video);
             else if (german) { captionsChosen.add(video); german.mode = 'showing'; }
@@ -122,65 +123,216 @@
         return result.sort((a, b) => a.start - b.start);
     }
 
-    let active = false, current = null, lastReport = -Infinity, restore = null;
-    const inline = {position: 'fixed', top: '0', right: '0', bottom: '0', left: '0',
-        width: '100%', height: '100%', 'max-width': 'none', 'max-height': 'none',
-        'object-fit': 'contain', 'background-color': 'black', 'z-index': '2147483647'};
-    function setExpanded(expanded) {
-        if (!expanded) {
-            if (restore) restore();
-            restore = null;
-            return true;
-        }
-        const video = current;
-        if (!video?.isConnected) return false;
-        if (restore) return true;
-        const original = Object.keys(inline).map(key =>
-            [key, video.style.getPropertyValue(key), video.style.getPropertyPriority(key)]);
-        const controls = video.controls;
-        for (const [key, value] of Object.entries(inline)) video.style.setProperty(key, value, 'important');
-        video.controls = true;
-        restore = () => {
-            for (const [key, value, priority] of original) video.style.setProperty(key, value, priority);
-            video.controls = controls;
-        };
-        return true;
+    let active = false, current = null, lastReport = -Infinity;
+    const playing = video => !video.paused && !video.ended;
+    const inPiP = video => video.webkitPresentationMode === 'picture-in-picture' || document.pictureInPictureElement === video;
+    const presented = video => video.isConnected && (video.webkitDisplayingFullscreen || inPiP(video) || visible(video));
+    const isEpisode = () => !main || /^\/(?:anime|serie)\/(?:stream\/)?[\w%-]+\/staffel-\d+\/episode-\d+\/?$/i.test(location.pathname);
+    const feature = video => video && video.duration >= 180 && video.duration <= 14400 && isEpisode();
+    const waiting = new WeakSet();
+    function supportsPiP(video) {
+        if (inPiP(video)) return true;
+        if (video.disablePictureInPicture) return false;
+        return Boolean((document.pictureInPictureEnabled && video.requestPictureInPicture) ||
+            (video.webkitSetPresentationMode && video.webkitSupportsPresentationMode?.('picture-in-picture')));
     }
 
-    const playing = video => !video.paused && !video.ended;
-    const presented = video => video.isConnected && (video.webkitDisplayingFullscreen ||
-        video.webkitPresentationMode === 'picture-in-picture' || document.pictureInPictureElement === video || visible(video));
+    // Keep the video in its document so WebKit continues playing and captions,
+    // time and the app's overlay all refer to the same media element.
+    let expansion = null, armed = null, fit = 'contain';
+    const unclipped = {transform: 'none', scale: 'none', translate: 'none', rotate: 'none',
+        filter: 'none', 'backdrop-filter': 'none', 'will-change': 'auto', perspective: 'none',
+        contain: 'none', 'clip-path': 'none', clip: 'auto', 'mask-image': 'none',
+        'transition-property': 'none', 'z-index': '2147483647'};
+    function expandElement(element, nonce) {
+        const undo = [];
+        function style(el, props) {
+            for (const [key, next] of Object.entries(props)) {
+                const value = el.style.getPropertyValue(key), priority = el.style.getPropertyPriority(key);
+                undo.push(() => el.style.setProperty(key, value, priority));
+                el.style.setProperty(key, next, 'important');
+            }
+        }
+        for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) {
+            const root = ancestor === document.documentElement || ancestor === document.body;
+            const overflow = root ? 'hidden' : 'visible';
+            const props = {...unclipped, 'overflow-x': overflow, 'overflow-y': overflow};
+            if (!root && getComputedStyle(ancestor).position === 'static') props.position = 'relative';
+            style(ancestor, props);
+        }
+        style(element, {...unclipped, position: 'fixed', top: '0', left: '0', bottom: 'auto', right: 'auto',
+            width: '100%', height: '100%', 'max-width': 'none', 'max-height': 'none',
+            'min-width': '0', 'min-height': '0', 'box-sizing': 'border-box', 'object-fit': fit,
+            'object-position': 'center', 'background-color': 'black', 'border-radius': '0', 'touch-action': 'none'});
+        if (element === current) {
+            const controls = element.controls;
+            element.playsInline = true;
+            element.controls = false;
+            undo.push(() => { element.controls = controls; });
+        }
+        const viewport = window.visualViewport;
+        if (viewport) {
+            const resize = () => {
+                if (!viewport.width || !viewport.height) return;
+                for (const [key, n] of Object.entries({width: viewport.width, height: viewport.height,
+                    left: viewport.offsetLeft, top: viewport.offsetTop})) element.style.setProperty(key, n + 'px', 'important');
+            };
+            resize();
+            for (const event of ['resize', 'scroll']) {
+                viewport.addEventListener(event, resize);
+                undo.push(() => viewport.removeEventListener(event, resize));
+            }
+        }
+        expansion = {element, nonce, undo};
+        armed = null;
+        relay(true, nonce);
+    }
+
+    // Each parent can resize its own iframe only. A single-use nonce, supplied
+    // by Swift in the isolated world, expires if no selected child responds.
+    function relay(expanded, nonce) {
+        if (!main && nonce) window.parent.postMessage({orbitFullscreen: 1, expanded, nonce}, '*');
+    }
+    function collapse(lost = false) {
+        if (!expansion) return;
+        const {undo, nonce} = expansion;
+        expansion = null;
+        fit = 'contain';
+        for (const restore of undo.reverse()) restore();
+        relay(false, nonce);
+        if (lost) bridge.postMessage({type: 'fullscreen', expanded: false});
+    }
+    function armFullscreen(nonce) {
+        if (nonce === false) { armed = null; collapse(); return true; }
+        if (!active || !isEpisode() || typeof nonce !== 'string' || !/^[\w-]{8,128}$/.test(nonce)) return false;
+        armed = {nonce, until: performance.now() + 3000};
+        return true;
+    }
+    const authorized = nonce => armed && armed.nonce === nonce && performance.now() <= armed.until;
+    function setExpanded(expanded, nonce) {
+        if (expanded === false) { armed = null; collapse(); return true; }
+        if (expanded !== true || !feature(current) || !presented(current) || inPiP(current)) return false;
+        if (expansion) return expansion.element === current;
+        if (!main && !authorized(nonce)) return false;
+        expandElement(current, nonce);
+        return true;
+    }
+    function childMessage(event) {
+        const data = event.data;
+        if (!active || !event.isTrusted || !isEpisode() || !event.source || data?.orbitFullscreen !== 1 ||
+            typeof data.expanded !== 'boolean' || !event.origin.startsWith('https://')) return;
+        if (data.expanded ? expansion || !authorized(data.nonce) : !expansion || expansion.nonce !== data.nonce) return;
+        const frame = Array.from(document.querySelectorAll('iframe')).find(el => el.contentWindow === event.source);
+        if (!frame) return;
+        if (data.expanded && visible(frame)) expandElement(frame, data.nonce);
+        else if (!data.expanded && expansion?.element === frame) collapse();
+    }
+
+    // Fullscreen is an app state. Never request the system fullscreen player.
+    function requestFullscreen(expanded) {
+        if (!feature(current) || !presented(current) || inPiP(current)) return false;
+        bridge.postMessage({type: 'fullscreen', expanded});
+        return true;
+    }
+    let lastNative = -Infinity, lastGesture = -Infinity;
+    function nativeFullscreen(video, event) {
+        if (!event.isTrusted || video !== current || !feature(video) || inPiP(video) ||
+            !(video.webkitDisplayingFullscreen || video.webkitPresentationMode === 'fullscreen') ||
+            performance.now() - lastNative < 750) return;
+        lastNative = performance.now();
+        try {
+            if (video.webkitExitFullscreen) video.webkitExitFullscreen();
+            else video.webkitSetPresentationMode?.('inline');
+        } catch { return; }
+        if (!expansion) requestFullscreen(true);
+    }
+    function fullscreenGesture(event) {
+        if (!event.isTrusted || !feature(current) || inPiP(current)) return;
+        const target = event.target;
+        const container = current.closest('.plyr,.video-js,.jwplayer,.mejs__container,.mejs-container,[data-player]') || current.parentElement;
+        if (target !== current && !container?.contains(target)) return;
+        if (event.type === 'dblclick') {
+            if (target !== current && !target.closest?.('.plyr__video-wrapper,.jw-media,.vjs-tech,.mejs__mediaelement')) return;
+        } else {
+            const button = target.closest?.('[data-plyr="fullscreen"],.vjs-fullscreen-control,.jw-icon-fullscreen,' +
+                '.mejs__fullscreen-button,.mejs-fullscreen-button,.fullscreen-button,.fullscreen-toggle,' +
+                '[data-action="fullscreen"],[data-fullscreen-toggle],button,[role="button"],[aria-label],[title]');
+            if (!button || !container?.contains(button)) return;
+            const label = ['aria-label', 'title', 'data-action', 'data-plyr', 'class', 'id']
+                .map(key => button.getAttribute(key) || '').join(' ') + ' ' + clean(button.innerText);
+            if (!/vollbild|full[\s_-]?screen/i.test(label) && !button.hasAttribute('data-fullscreen-toggle')) return;
+        }
+        if (!presented(current)) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (performance.now() - lastGesture < 400) return;
+        lastGesture = performance.now();
+        requestFullscreen(!expansion);
+    }
+    let nativeButtonStyle = null;
+    function hideFullscreenButton(video) {
+        if (!nativeButtonStyle) {
+            nativeButtonStyle = document.createElement('style');
+            nativeButtonStyle.textContent = 'video[data-orbit-inline]::-webkit-media-controls-fullscreen-button{display:none!important}';
+            (document.head || document.documentElement).appendChild(nativeButtonStyle);
+        }
+        if (!video.hasAttribute('data-orbit-inline')) video.setAttribute('data-orbit-inline', '');
+    }
+    function release() {
+        if (expansion?.element === current) collapse(true);
+        current?.removeAttribute('data-orbit-inline');
+        current = null;
+        fit = 'contain';
+    }
     function report(video, force = false) {
-        if (!active || !Number.isFinite(video.duration) || video.duration < 60 || video.duration > 14400 ||
-            !Number.isFinite(video.currentTime)) return;
-        if (!force && performance.now() - lastReport < 1000) return;
+        if (!active) return;
+        if (!feature(video) || !Number.isFinite(video.currentTime)) {
+            if (video === current) release();
+            return;
+        }
+        if (!force && performance.now() - lastReport < (expansion ? 420 : 1000)) return;
         const shown = presented(video);
         if (video !== current) {
             if (!shown || !playing(video) || (current && playing(current) && presented(current))) return;
-            setExpanded(false);
+            if (current) release();
             current = video;
+            hideFullscreenButton(video);
         }
         lastReport = performance.now();
         const audio = shown ? selectTracks(video) : '';
+        const subtitles = subtitlesFor(video);
         bridge.postMessage({type: 'video', currentTime: video.currentTime, duration: video.duration,
             playing: playing(video) && shown, visible: Boolean(shown), ended: video.ended,
+            rate: video.playbackRate || 1, muted: Boolean(video.muted),
+            buffering: playing(video) && (waiting.has(video) || video.readyState < 3),
+            pip: inPiP(video), canPiP: supportsPiP(video), captions: subtitles.some(t => t.mode === 'showing'),
+            hasCaptions: subtitles.length > 0,
             title: title(), segments: segments(video), language: audio});
-        if (!shown) { setExpanded(false); current = null; }
+        if (!shown) release();
     }
 
     const observed = new WeakSet();
     function discover() {
+        if (expansion && !expansion.element.isConnected) collapse(true);
         if (current && !current.isConnected) report(current, true);
         for (const video of document.querySelectorAll('video')) {
             if (observed.has(video)) continue;
             observed.add(video);
             video.playsInline = true;
             video.addEventListener('timeupdate', () => report(video));
-            for (const event of ['playing', 'pause', 'ended', 'seeked', 'durationchange', 'webkitpresentationmodechanged',
+            for (const event of ['playing', 'pause', 'waiting', 'canplay', 'ended', 'seeked', 'durationchange',
+                'volumechange', 'ratechange', 'webkitpresentationmodechanged',
                 'enterpictureinpicture', 'leavepictureinpicture', 'webkitbeginfullscreen', 'webkitendfullscreen']) {
-                video.addEventListener(event, () => report(video, true));
+                video.addEventListener(event, e => {
+                    if (event === 'waiting') waiting.add(video);
+                    if (['playing', 'canplay', 'pause', 'ended'].includes(event)) waiting.delete(video);
+                    report(video, true);
+                    if (event === 'webkitbeginfullscreen' || event === 'webkitpresentationmodechanged') nativeFullscreen(video, e);
+                });
             }
             video.addEventListener('emptied', () => {
+                if (video === current) release();
+                waiting.delete(video);
                 audioChosen.delete(video);
                 captionsChosen.delete(video);
             });
@@ -208,7 +360,7 @@
             timer = setTimeout(() => { timer = null; discover(); sendPage(); }, 250);
         }
         // Avoid rescanning the entire episode list when the player's timer changes.
-        const relevant = 'video,a[href],h1,title';
+        const relevant = 'video,iframe,a[href],h1,title';
         new MutationObserver(records => {
             for (const change of records) {
                 if (change.type === 'attributes' || change.target.closest?.(relevant)) { refresh(); return; }
@@ -221,17 +373,22 @@
         }).observe(document, {subtree: true, childList: true, attributes: true,
             attributeFilter: ['href', 'hidden', 'aria-hidden', 'aria-disabled', 'rel']});
         window.addEventListener('popstate', refresh);
+        window.addEventListener('message', childMessage);
+        for (const type of ['click', 'dblclick', 'touchend']) {
+            window.addEventListener(type, fullscreenGesture, {capture: true, passive: false});
+        }
         window.addEventListener('pageshow', event => {
             if (!event.persisted) return;
             if (main) snapshot();
             else bridge.postMessage({type: 'ready'});
         });
-        window.addEventListener('pagehide', () => { if (current) report(current, true); setExpanded(false); });
+        window.addEventListener('pagehide', () => { if (current) report(current, true); armed = null; collapse(true); });
         return true;
     }
 
     globalThis.orbitPlayer = Object.freeze({
-        activate, snapshot, setExpanded,
+        activate, snapshot, armFullscreen, setExpanded,
+        isExpanded() { return Boolean(expansion?.element?.isConnected); },
         seek(seconds) {
             if (!current?.isConnected || !Number.isFinite(current.duration) ||
                 !Number.isFinite(seconds) || seconds < 0 || seconds > current.duration) return false;
@@ -246,11 +403,46 @@
                 return true;
             } catch { return false; }
         },
-        enterFullscreen() {
-            if (!current?.isConnected) return false;
+        enterFullscreen() { return requestFullscreen(true); },
+        setRate(rate) {
+            if (!current?.isConnected || !Number.isFinite(rate) || rate < 0.5 || rate > 2) return false;
+            try { current.playbackRate = rate; report(current, true); return true; } catch { return false; }
+        },
+        setMuted(muted) {
+            if (!current?.isConnected || typeof muted !== 'boolean') return false;
+            current.muted = muted;
+            report(current, true);
+            return true;
+        },
+        setFit(value) {
+            if (!current?.isConnected || !['contain', 'cover'].includes(value)) return false;
+            fit = value;
+            if (expansion?.element === current) current.style.setProperty('object-fit', fit, 'important');
+            return true;
+        },
+        setCaptions(enabled) {
+            if (!current?.isConnected || typeof enabled !== 'boolean') return false;
+            const subtitles = subtitlesFor(current);
+            if (!subtitles.length) return false;
+            captionsChosen.add(current);
+            const audio = language(Array.from(current.audioTracks || []).find(t => t.enabled));
+            const choice = subtitles.find(t => t.mode === 'showing') || subtitles.find(t => language(t) === 'de') ||
+                subtitles.find(t => audio && language(t) === audio) || subtitles.find(t => language(t) === 'en') || subtitles[0];
+            for (const track of subtitles) {
+                if (enabled && track === choice) track.mode = 'showing';
+                else if (track.mode === 'showing') track.mode = 'disabled';
+            }
+            report(current, true);
+            return true;
+        },
+        togglePiP() {
+            const video = current;
+            if (!video?.isConnected || !supportsPiP(video)) return false;
             try {
-                if (current.webkitEnterFullscreen) current.webkitEnterFullscreen();
-                else if (current.requestFullscreen) current.requestFullscreen().catch(() => {});
+                if (video.webkitSetPresentationMode && (inPiP(video) || video.webkitSupportsPresentationMode?.('picture-in-picture'))) {
+                    video.webkitSetPresentationMode(inPiP(video) ? 'inline' : 'picture-in-picture');
+                } else if (document.pictureInPictureElement === video) document.exitPictureInPicture().catch(() => report(video, true));
+                else if (video.requestPictureInPicture) video.requestPictureInPicture().catch(() => report(video, true));
                 else return false;
                 return true;
             } catch { return false; }

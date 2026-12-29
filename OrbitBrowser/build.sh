@@ -43,7 +43,7 @@ xcrun --sdk "$sdk" actool "$PWD/Assets.xcassets" --compile "$app" \
     --target-device iphone --target-device ipad --app-icon AppIcon \
     --output-partial-info-plist "$stage/icons.plist" --warnings --errors
 test -s "$app/Assets.car"
-cp Sources/PlayerScript.js AdAway.txt "$app/"
+cp Sources/PlayerScript.js AdAway.txt Alps.jpg "$app/"
 test -s "$app/PlayerScript.js"
 test -s "$app/AdAway.txt"
 
@@ -57,7 +57,7 @@ info.update(plistlib.loads(Path(icons).read_bytes()))
 info.update(CFBundleSupportedPlatforms=[platform], DTPlatformName=sdk, DTSDKName=sdk + version)
 assert info["CFBundleIdentifier"] == "com.ahmad.orbit"
 assert info["CFBundleExecutable"] == "Orbit"
-assert (info["CFBundleShortVersionString"], info["CFBundleVersion"]) == ("1.0.0", "1")
+assert (info["CFBundleShortVersionString"], info["CFBundleVersion"]) == ("1.1.0", "2")
 assert info["CFBundleIcons"]["CFBundlePrimaryIcon"]
 Path(dest).write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
 PY
