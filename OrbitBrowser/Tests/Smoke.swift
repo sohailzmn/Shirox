@@ -53,6 +53,16 @@ enum Smoke {
               "WebKit lists=\(filters.lists.count) hosts=\(filters.hosts.count) \(filters.message)")
         guard filters.ready else { return }
 
+        // Capture the real, already mounted start page before navigating.
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+           let home = scene.windows.first(where: { $0.isKeyWindow }) {
+            let image = UIGraphicsImageRenderer(bounds: home.bounds).image { _ in
+                home.drawHierarchy(in: home.bounds, afterScreenUpdates: true)
+            }
+            let file = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("home.png")
+            try? image.pngData()?.write(to: file)
+        }
         let web = tab.web
         tab.location = page
         let shown = await wait(5) { web.window != nil && web.bounds.width > 0 }

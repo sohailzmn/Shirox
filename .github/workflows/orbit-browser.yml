@@ -11,11 +11,29 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
-      - name: Start the iPad simulator in parallel
+      - name: Run player and policy tests
+        run: |
+          node --test OrbitBrowser/Tests/player.test.cjs
+          for name in AdDomains Episode WebProtection AniChapters; do
+            xcrun swiftc -swift-version 5 OrbitBrowser/Sources/{AdDomains,Episode,WebProtection,AniChapters}.swift "OrbitBrowser/Tests/${name}Tests.swift" -o "$RUNNER_TEMP/test"
+            "$RUNNER_TEMP/test"
+          done
+      - name: Build standalone unsigned device IPA
+        if: "!contains(github.event.head_commit.message, '[simulator-only]')"
+        run: bash OrbitBrowser/build.sh
+      - uses: actions/upload-artifact@v4
+        if: "!contains(github.event.head_commit.message, '[simulator-only]')"
+        with:
+          name: Orbit-iOS
+          path: OrbitBrowser/build/Orbit.ipa
+          if-no-files-found: error
+      - name: Build browser and tests for iOS Simulator
+        run: bash OrbitBrowser/build.sh simulator
+      - name: Start iPad simulator
         run: |
           python3 - <<'PY'
           import json, os, subprocess
@@ -26,22 +44,6 @@ jobs:
           with open(os.environ['GITHUB_ENV'], 'a') as f: f.write('SIM='+device['udid']+'\n')
           subprocess.run(['xcrun','simctl','boot',device['udid']],timeout=250,check=False)
           PY
-      - name: Run player and policy tests
-        run: |
-          node --test OrbitBrowser/Tests/player.test.cjs
-          for name in AdDomains Episode WebProtection AniChapters; do
-            xcrun swiftc -swift-version 5 OrbitBrowser/Sources/{AdDomains,Episode,WebProtection,AniChapters}.swift "OrbitBrowser/Tests/${name}Tests.swift" -o "$RUNNER_TEMP/test"
-            "$RUNNER_TEMP/test"
-          done
-      - name: Build standalone unsigned device IPA
-        run: bash OrbitBrowser/build.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Orbit-iOS
-          path: OrbitBrowser/build/Orbit.ipa
-          if-no-files-found: error
-      - name: Build browser and tests for iOS Simulator
-        run: bash OrbitBrowser/build.sh simulator
       - name: Wait for simulator to finish booting
         run: xcrun simctl bootstatus "$SIM" -b
       - name: Verify WebKit blocking and local video in Orbit
@@ -61,10 +63,6 @@ jobs:
           codesign --force --sign - --timestamp=none "$app"
           xcrun simctl install "$SIM" "$app"
           base="$(xcrun simctl get_app_container "$SIM" com.ahmad.orbit data)"
-          xcrun simctl launch "$SIM" com.ahmad.orbit --home
-          sleep 15
-          xcrun simctl io "$SIM" screenshot OrbitBrowser/build/results/home.png
-          xcrun simctl terminate "$SIM" com.ahmad.orbit || true
           xcrun simctl launch "$SIM" com.ahmad.orbit
           for i in {1..120}; do
             if test -s "$base/Library/Caches/smoke.txt"; then break; fi
@@ -72,6 +70,9 @@ jobs:
           done
           sleep 2
           xcrun simctl io "$SIM" screenshot OrbitBrowser/build/results/player.png
+          if test -f "$base/Library/Caches/home.png"; then
+            cp "$base/Library/Caches/home.png" OrbitBrowser/build/results/home.png
+          fi
           cp "$base/Library/Caches/smoke.txt" OrbitBrowser/build/results/smoke.txt
           cat OrbitBrowser/build/results/smoke.txt
           grep -x PASS OrbitBrowser/build/results/smoke.txt
