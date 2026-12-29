@@ -77,8 +77,10 @@ import SwiftUI
                   data.count < 1_500_000, let text = String(data: data, encoding: .utf8),
                   text.hasPrefix("# AdAway") else { throw URLError(.badServerResponse) }
             let parsed = AdDomains.parse(text)
-            guard (3000...24000).contains(parsed.count), parsed.contains("doubleclick.net") ||
-                !parsed.isDisjoint(with: hosts) else { throw URLError(.cannotParseResponse) }
+            guard (3000...24000).contains(parsed.count),
+                  parsed.intersection(hosts).count >= min(parsed.count, hosts.count) / 2 else {
+                throw URLError(.cannotParseResponse)
+            }
             if parsed != hosts {
                 let list = try await compile("orbit-update", AdDomains.rules(parsed))
                 try FileManager.default.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)

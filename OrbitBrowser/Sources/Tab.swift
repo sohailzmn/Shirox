@@ -135,7 +135,7 @@ private final class Bridge: NSObject, WKScriptMessageHandler {
     func open(_ url: URL) {
         guard permitted(url, from: nil, direct: true, main: true) else { reject(); return }
         initial = url
-        guard ready else { return }
+        guard ready else { notify(Filters.shared.message); return }
         resetPlayer()
         episode = nil
         location = url
@@ -192,7 +192,9 @@ private final class Bridge: NSObject, WKScriptMessageHandler {
         let typed = main && initial == url
         let tap = action.sourceFrame.isMainFrame && action.navigationType == .linkActivated &&
             observedLink?.url == url && Date().timeIntervalSince(observedLink?.date ?? .distantPast) < 1.5
-        let direct = typed || (main && tap) || action.navigationType == .backForward
+        // On episode pages even a tap may have landed on an invisible advertising
+        // link. Keep playback inside the site unless navigation came from Orbit.
+        let direct = typed || (main && tap && episode == nil) || action.navigationType == .backForward
         if main { initial = nil; observedLink = nil }
         guard !action.shouldPerformDownload,
               permitted(url, from: committed ?? location, direct: direct, main: main),

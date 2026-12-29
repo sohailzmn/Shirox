@@ -24,6 +24,8 @@ enum WebProtectionTests {
             precondition(blocked(ad) && !allows(ad, tap: true) && !allows(ad, main: false))
         }
         precondition(blocked("https://connect.facebook.net/de_DE/fbevents.js"))
+        precondition(blocked("https://cdn.example.org/public/popunder.min.js?site=test"))
+        precondition(blocked("https://example.org/adserver/asyncjs.php"))
         for clean in ["https://notdoubleclick.net/", "https://doubleclick.net.example.org/",
                       "https://example.org/a/doubleclick.net/b?next=https://popads.net/",
                       "https://cdn.example.org/media/ads/episode.m3u8", "https://www.facebook.com/travel"] {

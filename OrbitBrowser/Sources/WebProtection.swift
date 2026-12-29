@@ -19,6 +19,14 @@ enum WebProtection {
         "popunder.net", "propellerads.com", "pushame.com", "pushground.com",
         "pushwelcome.com", "realsrv.com", "revenuehits.com", "trafficstars.com",
         "vertamedia.com", "zedo.com", "zergnet.com",
+        "adnxs-simple.com", "adsterra.org", "adskeeper.com", "adskeeper.co.uk",
+        "adskeeper.net", "clickaine.com", "clickadilla.com", "dtscout.com",
+        "popads.com", "popcash.com", "popunder.ru", "popmyads.com", "popunderjs.com",
+        "propeller-tracking.com", "pushcrew.com", "richads.com",
+        "hilltopads.com", "ad-maven.net", "adnium.com", "adspyglass.com",
+        "adform.com", "adservice.google.co.uk", "adtrafficquality.google", "adup-tech.com",
+        "adzerk.net", "emxdgt.com", "adkernel.com", "ligatus.com", "plista.com",
+        "connatix.com", "seedtag.com",
         "google-analytics.com", "analytics.google.com", "bat.bing.com",
         "clarity.ms", "hotjar.com", "hotjar.io", "mouseflow.com", "scorecardresearch.com",
         "quantserve.com", "chartbeat.net", "etracker.de", "ioam.de", "matomo.cloud",
@@ -37,7 +45,10 @@ enum WebProtection {
             prefix + #"facebook\.com/tr[/?]"#,
             prefix + #"connect\.facebook\.net/[a-z_]+/fbevents\.js"#,
             prefix + #"googletagmanager\.com/gtag/js"#,
-            prefix + #"tiktok\.com/i18n/pixel/"#
+            prefix + #"tiktok\.com/i18n/pixel/"#,
+            #"/popunder\.js"#, #"/popunder\.min\.js"#, #"/popads\.js"#,
+            #"/adserver/serve/"#, #"/adsbygoogle\.js"#, #"/prebid\.js"#,
+            #"/prebid\.min\.js"#, #"/ads/banner/"#, #"/adserver/asyncjs\.php"#
         ]
         var list: [[String: [String: String]]] = filters.map {
             ["trigger": ["url-filter": $0], "action": ["type": "block"]]
@@ -46,7 +57,12 @@ enum WebProtection {
             "ins.adsbygoogle", "[id^='div-gpt-ad-']", "iframe[id^='google_ads_iframe_']",
             "[data-ad-client][data-ad-slot]", ".advertisement-banner", ".ad-slot",
             ".ad-banner", ".ad-leaderboard", ".werbebanner", "#werbebanner",
-            ".taboola-container", ".OUTBRAIN[data-widget-id]"
+            ".taboola-container", ".OUTBRAIN[data-widget-id]", ".ad-overlay", ".ads-overlay",
+            ".ad-container", ".ad-wrapper", ".ad-unit", ".ad-placeholder",
+            "#ad-overlay", "#ad-banner", ".ad-popup", ".popup-ad", ".popunder-ad",
+            "[data-ad-unit]", "[data-ad-placement]", "[data-advertisement]",
+            ".werbung-banner", ".werbung-container", "#werbung", ".werbeplatz",
+            "iframe[src*='//ads.']", "a[href*='//ad.doubleclick.net/']"
         ]
         list.append(["trigger": ["url-filter": ".*"],
                      "action": ["type": "css-display-none", "selector": selectors.joined(separator: ",")]])
