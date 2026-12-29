@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
@@ -24,7 +24,7 @@ jobs:
           device=next((d for d in choices if 'iPad' in d['name']),choices[0])
           print(device['name'])
           with open(os.environ['GITHUB_ENV'], 'a') as f: f.write('SIM='+device['udid']+'\n')
-          subprocess.run(['xcrun','simctl','boot',device['udid']],timeout=90,check=False)
+          subprocess.run(['xcrun','simctl','boot',device['udid']],timeout=250,check=False)
           PY
       - name: Run player and policy tests
         run: |

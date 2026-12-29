@@ -185,9 +185,17 @@ enum Smoke {
     }
 
     private static func viewport(_ web: WKWebView, expanded: Bool) async throws -> String {
-        // SwiftUI changes the web view's bounds after the bridge replies.
-        try await Task.sleep(nanoseconds: 650_000_000)
-        return try await evaluate("""
+        // SwiftUI, the compositor and WebKit resize asynchronously. Require
+        // stable agreement across two samples, including the actual window.
+        var last = "no measurements"
+        var consecutive = 0
+        for _ in 0..<32 {
+            try await Task.sleep(nanoseconds: 250_000_000)
+            let bounds = web.bounds.size
+            let window = web.window?.bounds.size ?? .zero
+            let fullSize = window.width > 0 && abs(window.width - bounds.width) <= 2 &&
+                abs(window.height - bounds.height) <= 2
+            let measurement = try await evaluate("""
             const video = document.getElementById("sample");
             const rect = video.getBoundingClientRect();
             const native = !!(document.fullscreenElement || document.webkitFullscreenElement ||
@@ -196,12 +204,21 @@ enum Smoke {
                 Math.abs(rect.width - innerWidth) <= innerWidth * .05 &&
                 Math.abs(rect.height - innerHeight) <= innerHeight * .05;
             const normal = Math.abs(rect.width - 300) <= 1 && Math.abs(rect.height - 180) <= 1;
-            const ok = !native && (expanded ? covers && !video.controls : normal && video.controls);
+            const aligned = Math.abs(innerHeight - height) < 3 && Math.abs(innerWidth - width) < 3;
+            const ok = !native && aligned && (expanded ? covers && !video.controls : normal && video.controls);
             return (ok ? "ok " : "unexpected ") + JSON.stringify({
                 rect:[rect.left,rect.top,rect.width,rect.height],
                 viewport:[innerWidth,innerHeight], native, controls:video.controls
             });
-            """, on: web, arguments: ["expanded": expanded])
+            """, on: web, arguments: ["expanded": expanded, "height": Double(bounds.height), "width": Double(bounds.width)])
+            last = measurement + " web=\(bounds) window=\(window)"
+            if measurement.contains("\"native\":true") { return last }
+            if measurement.hasPrefix("ok ") && (!expanded || fullSize) {
+                consecutive += 1
+                if consecutive >= 2 { return last }
+            } else { consecutive = 0 }
+        }
+        return "unstable " + last
     }
 
     private static func wait(_ seconds: Int, until test: () -> Bool) async -> Bool {
